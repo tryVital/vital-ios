@@ -11,7 +11,7 @@ extension VitalClient {
       throw VitalAccessTokenError("Cannot get access token: User is not signed in with Vital Sign-In Token")
     }
 
-    return try await VitalJWTAuth.live.withAccessToken { $0 }
+    return try await shared.jwtAuth.withAccessToken { $0 }
   }
 
   /// Refresh the signed-in user's access token.
@@ -26,7 +26,7 @@ extension VitalClient {
       throw VitalAccessTokenError("Cannot get access token: User is not signed in with Vital Sign-In Token")
     }
 
-    return try await VitalJWTAuth.live.refreshToken()
+    return try await shared.jwtAuth.refreshToken()
   }
 }
 

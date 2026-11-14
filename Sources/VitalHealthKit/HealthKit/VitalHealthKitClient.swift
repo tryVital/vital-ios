@@ -1432,6 +1432,12 @@ extension SyncProgressStore {
         status = .expectedError
       }
 
+    } else if let error = error as? VitalJWTAuthError {
+      if case .keychainInaccessible = error {
+        // Device is locked. Sync fails expectedly.
+        status = .expectedError
+      }
+
     } else if let error = error as? VitalHealthKitClientError {
       if case .connectionPaused = error {
         // Connection is paused. Sync fails expectedly.

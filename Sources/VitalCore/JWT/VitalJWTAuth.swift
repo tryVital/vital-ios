@@ -15,6 +15,10 @@ public enum VitalJWTAuthError: Error, Hashable {
 
   /// The refresh token is invalid, and the user must be signed in again with a new Vital Sign-In Token.
   case needsReauthentication
+
+  /// Keychain credentials are temporarily inaccessible. Retry when protected data is available.
+  /// This error does not sign out or reset the session.
+  case keychainInaccessible
 }
 
 internal struct VitalJWTAuthUserContext {
@@ -35,37 +39,27 @@ internal actor VitalJWTAuth {
   internal static let live = VitalJWTAuth()
   private static let keychainKey = "vital_jwt_auth"
 
-  nonisolated var currentUserId: String? {
-    return getGist()?.userId
-  }
-
-  nonisolated var pendingReauthentication: Bool {
-    return getGist()?.pendingReauthentication ?? false
-  }
-
-  private let storage: VitalJWTAuthStorage
   private let session: URLSession
 
   private let parkingLot = ParkingLot()
-  private var cachedRecord: VitalJWTAuthRecord? = nil
+  private var revision = UUID()
 
   // Moments where it would materially affect `VitalClient.Type.status`.
   internal nonisolated let statusDidChange = PassthroughSubject<VitalJWTAuthChangeReason, Never>()
 
   init(
-    storage: VitalJWTAuthStorage = VitalJWTAuthStorage()
+    session: URLSession = URLSession(configuration: .ephemeral)
   ) {
-    self.storage = storage
-    self.session = URLSession(configuration: .ephemeral)
+    self.session = session
   }
 
   func signIn(with signInToken: VitalSignInToken) async throws {
     let record = try getRecord()
     let claims = try signInToken.unverifiedClaims()
 
-    if let recordGist = record?.gist {
-      if isSameUser(claims, recordGist) {
-        if !recordGist.pendingReauthentication {
+    if let recordSnapshot = record?.snapshot {
+      if isSameUser(claims, recordSnapshot) {
+        if !recordSnapshot.pendingReauthentication {
           // No recorded need for reauthentication
           // Early exit gracefully.
           VitalLogger.core.info("re-signing-in current user; skipping exchange", source: "VitalJWTAuth")
@@ -75,7 +69,7 @@ internal actor VitalJWTAuth {
         VitalLogger.core.info("re-signing-in current user; will re-exchange", source: "VitalJWTAuth")
 
       } else {
-        VitalLogger.core.info("already signed in as \(recordGist.userId); token belongs to \(claims.userId)", source: "VitalJWTAuth")
+        VitalLogger.core.info("already signed in as \(recordSnapshot.userId); token belongs to \(claims.userId)", source: "VitalJWTAuth")
 
         // Not the same user.
         throw VitalJWTSignInError.alreadySignedIn
@@ -93,7 +87,9 @@ internal actor VitalJWTAuth {
       ]
     )
 
+    let revision = self.revision
     let (data, response) = try await session.data(for: request)
+    guard revision == self.revision else { throw CancellationError() }
     let httpResponse = response as! HTTPURLResponse
 
     switch httpResponse.statusCode {
@@ -148,6 +144,10 @@ internal actor VitalJWTAuth {
       throw VitalJWTAuthError.notSignedIn
     }
 
+    guard !record.pendingReauthentication else {
+      throw VitalJWTAuthError.needsReauthentication
+    }
+
     do {
       guard !record.isExpired() else {
         throw VitalJWTAuthNeedsRefresh()
@@ -194,7 +194,10 @@ internal actor VitalJWTAuth {
         from: ["grant_type": "refresh_token", "refresh_token": record.refreshToken]
       )
 
+      let revision = self.revision
       let (data, response) = try await session.data(for: request)
+      // A response for a signed-out session must not restore or invalidate its replacement.
+      guard revision == self.revision else { throw CancellationError() }
       let httpResponse = response as! HTTPURLResponse
 
       switch httpResponse.statusCode {
@@ -238,111 +241,76 @@ internal actor VitalJWTAuth {
     }
   }
 
-  nonisolated func getGist() -> VitalJWTAuthRecordGist? {
-    let storedGist = storage.getGist()
-
-    // Try Keychain first
-    // If it fails, then we fallback to the gist
+  /// Reads metadata directly from the canonical credentials without mutating the session.
+  /// Temporary Keychain inaccessibility propagates so legacy migration can retry after unlock.
+  nonisolated func readSessionSnapshot() throws -> VitalJWTAuthSessionSnapshot? {
     do {
-      var record: VitalJWTAuthRecord? = try Current.secureStorage.get(key: Self.keychainKey)
-      var derivedGist = record?.gist
-
-      if storedGist != derivedGist {
-        // Stored Gist disagrees with Derived Gist.
-        //
-        // This is not expected to happen except when app uninstallation has cleared the gist files
-        // but not the keychain items.
-        //
-        // We erase both the gist and the keychain item in this case.
-        VitalLogger.core.error("gist disagrees with keychain; app reinstalled? gist & keychain cleared", source: "VitalJWTAuth")
-
-        record = nil
-        derivedGist = nil
-        Current.secureStorage.clean(key: Self.keychainKey)
-        try? storage.setGist(nil)
-      }
-
-      return derivedGist
-
-    } catch _ {
-
-      // Failed to load from keychain. Serve the gist for the time being.
-      return storedGist
+      return try readRecord()?.snapshot
+    } catch is DecodingError {
+      return nil
     }
   }
 
-  /// Fails when keychain is inacessible
-  private func getRecord() throws -> VitalJWTAuthRecord? {
-    if let record = cachedRecord {
-      return record
-    }
+  func sessionSnapshot(notifyInvalidation: Bool = true) throws -> VitalJWTAuthSessionSnapshot? {
+    try getRecord(notifyInvalidation: notifyInvalidation)?.snapshot
+  }
 
-    let storedGist = storage.getGist()
-
-    // Backfill from keychain
+  private nonisolated func readRecord() throws -> VitalJWTAuthRecord? {
     do {
-      var record: VitalJWTAuthRecord? = try Current.secureStorage.get(key: Self.keychainKey)
-      var derivedGist = record?.gist
+      return try Current.secureStorage.get(key: Self.keychainKey)
+    } catch VitalKeychainError.interactionNotAllowed {
+      throw VitalJWTAuthError.keychainInaccessible
+    }
+  }
 
-      if storedGist != derivedGist {
-        // Stored Gist disagrees with Derived Gist.
-        //
-        // This is not expected to happen except when app uninstallation has cleared the gist files
-        // but not the keychain items.
-        //
-        // We erase both the gist and the keychain item in this case.
-        VitalLogger.core.error("gist disagrees with keychain; app reinstalled? gist & keychain cleared", source: "VitalJWTAuth")
-
-        record = nil
-        derivedGist = nil
-        Current.secureStorage.clean(key: Self.keychainKey)
-        try? storage.setGist(nil)
+  private func getRecord(notifyInvalidation: Bool = true) throws -> VitalJWTAuthRecord? {
+    do {
+      let record = try readRecord()
+      if notifyInvalidation, record == nil, case .jwt? = Current.startupParamsStorage.get()?.authStrategy {
+        statusDidChange.send(.userNoLongerValid)
       }
-
-      try self.storage.setGist(derivedGist)
-      self.cachedRecord = record
-
       return record
-
     } catch is DecodingError {
       VitalLogger.core.error("auto signout: failed to decode keychain auth record", source: "VitalJWTAuth")
-      try? setRecord(nil, reason: .userNoLongerValid)
+      if notifyInvalidation {
+        try setRecord(nil, reason: .userNoLongerValid)
+      }
       return nil
-
-    } catch VitalKeychainError.interactionNotAllowed {
-      VitalLogger.core.error("keychain is inaccessible currently", source: "VitalJWTAuth")
-      throw VitalKeychainError.interactionNotAllowed
     }
   }
 
   private func setRecord(_ record: VitalJWTAuthRecord?, reason: VitalJWTAuthChangeReason) throws {
-    if let record = record {
-      try Current.secureStorage.set(value: record, key: Self.keychainKey)
-    } else {
-      Current.secureStorage.clean(key: Self.keychainKey)
+    // No in-flight request may restore an earlier record after an attempted transition.
+    revision = UUID()
+    do {
+      if let record = record {
+        try Current.secureStorage.set(value: record, key: Self.keychainKey)
+      } else {
+        try Current.secureStorage.remove(key: Self.keychainKey)
+      }
+    } catch VitalKeychainError.interactionNotAllowed {
+      throw VitalJWTAuthError.keychainInaccessible
     }
 
-    try self.storage.setGist(record?.gist)
-
-    self.cachedRecord = record
     statusDidChange.send(reason)
   }
+
 }
 
-/// A gist of `VitalJWTAuthRecord` without the token secrets.
-/// This is stored in the UserDefaults (instead of Keychain).
-internal struct VitalJWTAuthRecordGist: Equatable, Codable {
+/// A transient, non-secret snapshot of the canonical Keychain record. Never persisted separately.
+internal struct VitalJWTAuthSessionSnapshot: Equatable {
   let environment: Environment
   let userId: String
   let teamId: String
   var pendingReauthentication: Bool = false
+
+  func matches(_ params: SDKStartupParams) -> Bool {
+    UUID(uuidString: userId) == params.userId && environment == params.authStrategy.environment
+  }
 }
 
 /// A `VitalJWTAuthRecord` records the current signed-in Vital SDK user.
 /// This is stored as a Keychain item.
-///
-/// A gist derived from this is stored in UserDefaults to workaround certain moments of
-/// inaccessible Keychain.
 private struct VitalJWTAuthRecord: Codable {
   let environment: Environment
   let userId: String
@@ -354,8 +322,8 @@ private struct VitalJWTAuthRecord: Codable {
   var expiry: Date
   var pendingReauthentication = false
 
-  var gist: VitalJWTAuthRecordGist {
-    VitalJWTAuthRecordGist(
+  var snapshot: VitalJWTAuthSessionSnapshot {
+    VitalJWTAuthSessionSnapshot(
       environment: environment,
       userId: userId,
       teamId: teamId,
@@ -618,25 +586,8 @@ public final class ParkingLot: @unchecked Sendable {
 }
 
 
-internal struct VitalJWTAuthStorage {
-  init() {}
-
-  func getGist() -> VitalJWTAuthRecordGist? {
-    return VitalGistStorage.shared.get(JWTAuthRecordGistKey.self)
-  }
-
-  func setGist(_ newValue: VitalJWTAuthRecordGist?) throws {
-    try VitalGistStorage.shared.set(newValue, for: JWTAuthRecordGistKey.self)
-  }
-}
-
-enum JWTAuthRecordGistKey: GistKey {
-  typealias T = VitalJWTAuthRecordGist
-  static var identifier: String { "vital_jwt_auth_gist" }
-}
-
-private func isSameUser(_ claims: VitalSignInTokenClaims, _ gist: VitalJWTAuthRecordGist) -> Bool {
-  return claims.teamId == gist.teamId && claims.userId == gist.userId && claims.environment == gist.environment
+private func isSameUser(_ claims: VitalSignInTokenClaims, _ snapshot: VitalJWTAuthSessionSnapshot) -> Bool {
+  return claims.teamId == snapshot.teamId && claims.userId == snapshot.userId && claims.environment == snapshot.environment
 }
 
 private func xWwwformUrlEncoded(from pairs: [String: String]) -> Data {

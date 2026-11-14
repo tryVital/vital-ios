@@ -32,17 +32,17 @@ struct VitalClientRestorationState: Equatable, Codable {
 extension VitalClient {
 
   static func migrateSecretsIfNeeded() throws {
-    // Check for JWT sign-in state.
-    if let jwtGist = VitalJWTAuth.live.getGist() {
+    // Migration requires readable credentials. A locked Keychain defers migration until unlock.
+    if let jwtSession = try sharedNoAutoConfig.jwtAuth.readSessionSnapshot() {
       // Signed in as JWT User.
       try Current.startupParamsStorage.set(
         SDKStartupParams(
-          userId: UUID(uuidString: jwtGist.userId)!,
-          authStrategy: .jwt(jwtGist.environment)
+          userId: UUID(uuidString: jwtSession.userId)!,
+          authStrategy: .jwt(jwtSession.environment)
         )
       )
 
-      VitalLogger.core.info("migrated from JWT Gist", source: "StartupParamsMigration")
+      VitalLogger.core.info("migrated from JWT Keychain record", source: "StartupParamsMigration")
       return
     }
 
