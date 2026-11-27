@@ -120,10 +120,10 @@ public struct SyncProgress: Codable {
     public let start: Date
     public var tags: Set<SyncContextTag>
 
-    public init(resource: VitalResource, tags: Set<SyncContextTag>) {
+    public init(resource: VitalResource, tags: Set<SyncContextTag>, start: Date = Date()) {
       self.resource = resource
       self.tags = tags
-      self.start = Date()
+      self.start = start
     }
   }
 
@@ -221,6 +221,9 @@ final class SyncProgressStore {
         switch status {
         case .completed, .error, .cancelled, .noData:
           $0.syncs[index].end = now
+
+        case .started:
+          $0.syncs[index].end = nil
 
         case .deprioritized:
           // Drop any deprioritized events beyond the first 10

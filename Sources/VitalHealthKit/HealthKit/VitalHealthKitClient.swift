@@ -97,6 +97,7 @@ public enum PermissionOutcome: Equatable, Sendable {
 
   let configuration: ProtectedBox<Configuration>
 
+  let historicalSerializer = ParkingLot()
   let syncSerializerLock = NSLock()
   var syncSerializer: [RemappedVitalResource: ParkingLot] = [:]
 
@@ -859,7 +860,7 @@ extension VitalHealthKitClient {
     VitalLogger.healthKit.info("done", source: "Reset")
   }
 
-  private func getLocalSyncState(
+  func getLocalSyncState(
     syncID: SyncProgress.SyncID? = nil,
     forceRemoteCheck: Bool = false
   ) async throws -> LocalSyncState {
@@ -896,7 +897,7 @@ extension VitalHealthKitClient {
       SyncProgressStore.shared.recordSync(syncID, .revalidatingSyncState)
     }
 
-    let previousState = storage.getLocalSyncState()
+    var previousState = storage.getLocalSyncState()
     let configuration = await configuration.get()
 
     let authState = try await authorizationState(store: self.store)
@@ -921,11 +922,17 @@ extension VitalHealthKitClient {
         tzinfo: TimeZone.current.identifier,
         requestStartDate: proposedStart,
         requestEndDate: now,
-        grantedPermissions: grantedPermissions
+        grantedPermissions: grantedPermissions,
+        supportsHistoricalProgress: configuration.mode.isAutomatic && (previousState == nil || previousState?.historicalPullId != nil)
       )
     )
 
-    let state = LocalSyncState(
+    if previousState?.sampleQueryHistory == true, let pullId = backendState.historicalPullId, pullId != previousState?.historicalPullId {
+      storage.resetHistoricalSync()
+      previousState = nil
+    }
+
+    var state = LocalSyncState(
       status: backendState.status,
 
       historicalStageAnchor: previousState?.historicalStageAnchor ?? now,
@@ -947,9 +954,11 @@ extension VitalHealthKitClient {
       expiresAt: Date().addingTimeInterval(Double(backendState.expiresIn ?? 14400)),
 
       reportingInterval: backendState.reportingInterval ?? previousState?.reportingInterval,
-      params: backendState.healthKitParams ?? UserSDKHealthKitParams.default
+      params: backendState.healthKitParams ?? UserSDKHealthKitParams.default,
+      historicalPullId: backendState.historicalPullId ?? (backendState.status == .paused ? previousState?.historicalPullId : nil)
     )
 
+    state.sampleQueryHistory = previousState?.sampleQueryHistory ?? (configuration.mode.isAutomatic && backendState.historicalPullId != nil)
     try storage.setLocalSyncState(state)
     _connectionStatusDidChange.send(())
 
@@ -983,8 +992,11 @@ extension VitalHealthKitClient {
     let hasCompletedHistoricalStage = storage.historicalStageDone(for: resource)
     || resource.wrapped == .profile
 
-    let now = Date()
-    let query = state.historicalStartDate(for: resource.wrapped) ..< (state.ingestionEnd ?? now)
+    let currentEnd = state.ingestionEnd ?? Date()
+    let historyEnd = state.historicalPullId == nil ? currentEnd : state.historicalEndDate
+    let historicalStart = state.historicalStartDate(for: resource.wrapped)
+    let dailyStart = state.sampleQueryHistory ? max(historicalStart, Date.dateAgo(state.historicalStageAnchor, days: 30)) : historicalStart
+    let query = (hasCompletedHistoricalStage ? dailyStart : historicalStart) ..< (hasCompletedHistoricalStage ? currentEnd : historyEnd)
 
     let instruction = SyncInstruction(stage: hasCompletedHistoricalStage ? .daily : .historical, query: query)
 
@@ -994,7 +1006,8 @@ extension VitalHealthKitClient {
         UserSDKHistoricalStageBeginBody(
           rangeStart: query.lowerBound,
           rangeEnd: query.upperBound,
-          backfillType: resource.wrapped.backfillType
+          backfillType: resource.wrapped.backfillType,
+          historicalPullId: state.historicalPullId
         )
       )
     }
@@ -1025,7 +1038,7 @@ extension VitalHealthKitClient {
         return true
       }
 
-      if let latestSync = syncProgress.backfillTypes[resource.wrapped.backfillType]?.latestSync {
+      if let latestSync = syncProgress.backfillTypes[resource.wrapped.backfillType]?.syncs.last {
         // IF historical stage not done, but last status is not in progress (incl. deprioritized)
         // We will let it through.
         // This ensures overall forward progress if one particular resource is erroring or stuck
@@ -1109,9 +1122,53 @@ extension VitalHealthKitClient {
     return true
   }
 
+  /// One scheduler owns all historical windows so older reads cannot overtake
+  /// another resource's recent window or its dependent workout streams.
+  @discardableResult
+  func syncHistoricalWindows(_ tags: Set<SyncContextTag>) async throws -> Bool {
+    while !historicalSerializer.tryTo(.enable) {
+      try await historicalSerializer.parkIfNeeded()
+    }
+    defer { _ = historicalSerializer.tryTo(.disable) }
+    while true {
+      try Task.checkCancellation()
+      let state = try await getLocalSyncState(syncID: nil)
+      guard configuration.value?.mode.isAutomatic == true, state.sampleQueryHistory else { return true }
+      let authorization = try await authorizationState(store: store)
+      let permissions = (grantedPermissions(from: authorization.askedPermissions) ?? []).sorted()
+      let resources = authorization.activeResources.filter { $0.wrapped != .profile && ($0.wrapped != .workoutStream || state.params.workoutStream) }
+      for resource in resources where !storage.historicalStageDone(for: resource) {
+        let saved = try storage.historicalBackfill(for: resource)
+        let zone = saved.flatMap { TimeZone(identifier: $0.timeZone) } ?? .current
+        guard let candidate = HistoricalBackfill.make(state: state, resource: resource.wrapped == .workoutStream ? .workout : resource.wrapped, permissions: permissions, timeZone: zone) else { continue }
+        if saved?.pullId == candidate.pullId && saved?.completed == true {
+          storage.markHistoricalStageDone(for: resource)
+        } else if saved?.pullId != candidate.pullId || saved?.permissions != permissions || saved?.historyStart != candidate.historyStart || saved?.historyEnd != candidate.historyEnd {
+          // Save the domain first: an interrupted reset repeats this window, never skips it.
+          try storage.setHistoricalBackfill(candidate, for: resource)
+          storage.clearHistoricalCursors(for: resource)
+        }
+      }
+      let pending = try resources.compactMap { resource -> (RemappedVitalResource, HistoricalBackfill)? in
+        guard !storage.historicalStageDone(for: resource), let backfill = try storage.historicalBackfill(for: resource), !backfill.completed else { return nil }
+        return (resource, backfill)
+      }.sorted {
+        if $0.1.windowEnd != $1.1.windowEnd { return $0.1.windowEnd > $1.1.windowEnd }
+        return $0.0.wrapped.priority < $1.0.wrapped.priority
+      }
+      guard let (resource, before) = pending.first else { return true }
+      let waitsForStreams = resource.wrapped == .workout && state.params.workoutStream
+        && resources.contains(VitalHealthKitStore.remapResource(.workoutStream))
+      await sync(resource, tags, historicalWindowOnly: true, reportsProgress: !waitsForStreams)
+      guard let after = try storage.historicalBackfill(for: resource), after.completed || after.windowEnd != before.windowEnd else { return false }
+    }
+  }
+
   private func sync(
     _ remappedResource: RemappedVitalResource,
-    _ tags: Set<SyncContextTag>
+    _ tags: Set<SyncContextTag>,
+    historicalWindowOnly: Bool = false,
+    reportsProgress: Bool = true
   ) async {
     let progressStore = SyncProgressStore.shared
     let progressReporter = SyncProgressReporter.shared
@@ -1129,6 +1186,18 @@ extension VitalHealthKitClient {
     guard self.pauseSynchronization == false else {
       VitalLogger.healthKit.info("[\(description)] skipped (sync paused)", source: "Sync")
       return
+    }
+
+    if !historicalWindowOnly && configuration.value?.mode.isAutomatic == true && !storage.historicalStageDone(for: remappedResource) && resource != .profile {
+      do {
+        if try await getLocalSyncState(syncID: nil).sampleQueryHistory {
+          _ = try await syncHistoricalWindows(tags)
+          return
+        }
+      } catch {
+        progressStore.recordError(syncID, error, context: "Historical windows")
+        return
+      }
     }
 
     let parkingLot = self.syncSerializerLock.withLock {
@@ -1170,7 +1239,7 @@ extension VitalHealthKitClient {
     let canProceed: Bool
 
     do {
-      canProceed = try await self.prioritizeSync(remappedResource, tags)
+      canProceed = historicalWindowOnly ? true : try await self.prioritizeSync(remappedResource, tags)
     } catch let error {
       progressStore.recordError(syncID, error, context: "prioritizeSync")
       return
@@ -1194,8 +1263,6 @@ extension VitalHealthKitClient {
       return
     }
 
-    progressStore.recordSync(syncID, .started)
-    progressReporter.syncBegin(syncID)
 
     // Make sure the entry in UserHistoryStore for today is up to date.
     UserHistoryStore.shared.record(TimeZone.current)
@@ -1203,7 +1270,7 @@ extension VitalHealthKitClient {
     // IMPORTANT: Must be called on ALL exit paths below.
     // Pay extra attention when doing early exits with returns and throws.
     func syncEnded(success: Bool) async {
-      if success {
+      if success && !historicalWindowOnly {
         scheduleDeprioritizedResourceRetries()
       }
 
@@ -1212,9 +1279,16 @@ extension VitalHealthKitClient {
 
     let instruction: SyncInstruction
     let state: LocalSyncState
+    let backfill: HistoricalBackfill?
 
     do {
-      (instruction, state) = try await computeSyncInstruction(remappedResource, syncID: syncID)
+      let (fullInstruction, localState) = try await computeSyncInstruction(remappedResource, syncID: syncID)
+      state = localState
+      backfill = historicalWindowOnly ? try storage.historicalBackfill(for: remappedResource) : nil
+      instruction = backfill.map { SyncInstruction(stage: .historical, query: $0.query) } ?? fullInstruction
+      if let backfill = backfill {
+        syncID = SyncProgress.SyncID(resource: resource, tags: tags.union([.historicalStage]), start: backfill.logStart)
+      }
 
       if instruction.stage == .historical {
         syncID.tags.insert(.historicalStage)
@@ -1232,10 +1306,15 @@ extension VitalHealthKitClient {
       return
     }
 
+    progressStore.recordSync(syncID, .started)
+    progressReporter.syncBegin(syncID)
+
     VitalLogger.healthKit.info("[\(description)] \(instruction)", source: "Sync")
 
     // Signal syncing (so the consumer can convey it to the user)
     _status.send(.syncing(resource))
+
+    let anchorStorage = backfill.map { storage.historicalStorage(for: remappedResource, backfill: $0) } ?? storage
 
     @Sendable func readStep(uncommittedAnchors: [StoredAnchor]) async throws -> (ProcessedResourceData?, [StoredAnchor], hasMore: Bool) {
       try Task.checkCancellation()
@@ -1248,14 +1327,16 @@ extension VitalHealthKitClient {
       (data, anchors) = try await store.readResource(
         remappedResource,
         instruction,
-        AnchorStorageOverlay(wrapped: self.storage, uncommittedAnchors: uncommittedAnchors),
+        AnchorStorageOverlay(wrapped: anchorStorage, uncommittedAnchors: uncommittedAnchors),
         ReadOptions(
           perDeviceActivityTS: state.perDeviceActivityTS,
           sleepDataAllowlist: configuration.sleepDataAllowlist,
           queryChunkSizes: appState == .background ? state.params.queryChunkSizesBackground : state.params.queryChunkSizesForeground,
           workoutStream: state.params.workoutStream,
           workoutHeartRate: state.params.workoutHeartRate,
-          workoutStreamConcurrency: state.params.workoutStreamConcurrency
+          workoutStreamConcurrency: state.params.workoutStreamConcurrency,
+          sleepContextBounds: state.sampleQueryHistory ? state.historicalStartDate(for: resource) ..< (state.ingestionEnd ?? Date()) : nil,
+          timeZone: backfill.flatMap { TimeZone(identifier: $0.timeZone) }
         )
       )
       try Task.checkCancellation()
@@ -1272,6 +1353,17 @@ extension VitalHealthKitClient {
       hasMore: Bool
     ) async throws -> Int {
       try Task.checkCancellation()
+
+      // Empty aggregate queries return nil, but recent history still needs its marker.
+      var data = data
+      if historicalWindowOnly && data == nil {
+        switch resource {
+        case .body: data = .summary(.body(BodyPatch(timeZones: [:])))
+        case .activity: data = .summary(.activity(ActivityPatch(activities: [])))
+        case .workoutStream where state.params.workoutStream: data = .summary(.workoutStream(WorkoutStreamPatch(workouts: [])))
+        default: break
+        }
+      }
 
       // We skip empty POST only in daily stage.
       // Empty POST is sent for historical stage, so we would consistently emit
@@ -1294,13 +1386,14 @@ extension VitalHealthKitClient {
         // Post data
         try await vitalClient.post(
           data,
-          instruction.taggedPayloadStage,
+          backfill.map { .historical(start: $0.historyStart, end: $0.historyEnd) } ?? instruction.taggedPayloadStage,
           .appleHealthKit,
           /// We can't use `vitalCalendar` here. We want to send the user's timezone
           /// rather than UTC (which is what `vitalCalendar` is set to).
-          TimeZone.current,
+          backfill.flatMap { TimeZone(identifier: $0.timeZone) } ?? TimeZone.current,
           // Is final chunk?
-          hasMore == false
+          !hasMore && (backfill?.isFinal ?? true) && (backfill == nil || reportsProgress),
+          backfill?.upload(isLastBatch: !hasMore, reportsProgress: reportsProgress) ?? (instruction.stage == .historical ? state.historicalPullId.map { SDKHistoricalUpload(historicalPullId: $0) } : nil)
         )
         didPost = true
       } else {
@@ -1323,7 +1416,7 @@ extension VitalHealthKitClient {
 
 
       // Save the anchor/date on a succesfull network call
-      anchors.forEach(storage.store(entity:))
+      anchors.forEach(anchorStorage.store(entity:))
       for anchor in anchors {
         if let artifactDirectory = anchor.artifactDirectory {
           await WorkoutStreamStagingStore.shared.deleteArtifactDirectory(artifactDirectory)
@@ -1348,9 +1441,13 @@ extension VitalHealthKitClient {
     pipelineScheduler.yield(.read())
 
     let uploadSemaphore = ParkingLot().semaphore
+    let historicalUploadFailed = ProtectedBox(value: false)
 
     let success = await withTaskGroup(of: Void.self, returning: Bool.self) { group in
-      defer { pipelineScheduler.finish() }
+      defer {
+        if historicalWindowOnly { group.cancelAll() }
+        pipelineScheduler.finish()
+      }
 
       for await stage in pipeline {
         switch stage {
@@ -1386,6 +1483,10 @@ extension VitalHealthKitClient {
                 }
 
               defer { uploadSemaphore.release() }
+              if historicalWindowOnly {
+                try Task.checkCancellation()
+                if await historicalUploadFailed.get() { throw CancellationError() }
+              }
 
               let signpost2 = VitalLogger.Signpost.begin(name: "upload", description: description)
               defer { signpost2.end() }
@@ -1399,7 +1500,14 @@ extension VitalHealthKitClient {
                 pipelineScheduler.yield(.read(uncommittedAnchors: anchors))
               }
 
-              let dataCount = try await uploadStep(data: data, anchors: anchors, hasMore: hasMore)
+              let dataCount: Int
+              do {
+                dataCount = try await uploadStep(data: data, anchors: anchors, hasMore: hasMore)
+              } catch {
+                // A prefetched page must not commit past an upload that failed.
+                if historicalWindowOnly { historicalUploadFailed.set(value: true) }
+                throw error
+              }
               progressStore.recordSync(syncID, dataCount >= 0 ? .uploadedChunk : .noData, dataCount: dataCount)
 
               if hasMore && streamSync {
@@ -1434,8 +1542,27 @@ extension VitalHealthKitClient {
           return false
 
         case .success:
-          self.storage.markHistoricalStageDone(for: remappedResource)
-          progressStore.recordSync(syncID, .completed)
+          if var window = backfill {
+            guard storage.getLocalSyncState()?.historicalPullId == window.pullId else {
+              progressStore.recordError(syncID, URLError(.cancelled), context: "Superseded history")
+              return false
+            }
+            window.advance()
+            do {
+              try self.storage.setHistoricalBackfill(window, for: remappedResource)
+              self.storage.clearHistoricalCursors(for: remappedResource)
+            } catch {
+              progressStore.recordError(syncID, error, context: "Historical checkpoint")
+              return false
+            }
+            if window.completed {
+              self.storage.markHistoricalStageDone(for: remappedResource)
+              progressStore.recordSync(syncID, .completed)
+            }
+          } else {
+            self.storage.markHistoricalStageDone(for: remappedResource)
+            progressStore.recordSync(syncID, .completed)
+          }
           VitalLogger.healthKit.info("[\(description)] completed", source: "Sync")
           return true
         }
@@ -1458,7 +1585,7 @@ extension VitalHealthKitClient {
     // Start stream extraction only after the workout sync has fully completed. In the
     // historical stage, starting it from uploadStep races prioritization while workout
     // is still marked as in progress, causing workoutStream to be deprioritized.
-    if success,
+    if success, !historicalWindowOnly,
        resource == .workout,
        state.params.workoutStream,
        configuration.mode.isAutomatic
