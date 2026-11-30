@@ -22,7 +22,7 @@ public extension VitalClient.Summary {
     provider: Provider.Slug,
     timeZone: TimeZone,
     isFinalChunk: Bool = true,
-    historicalUpload: SDKHistoricalUpload? = nil
+    historicalChunk: SDKHistoricalChunk? = nil
   ) async throws -> Void {
     let userId = try await self.client.getUserId()
     let configuration = await self.client.configuration.get()
@@ -33,7 +33,7 @@ public extension VitalClient.Summary {
       provider: provider,
       data: VitalAnyEncodable(summaryData.payload),
       isFinalChunk: isFinalChunk,
-      historicalUpload: historicalUpload
+      historicalChunk: historicalChunk
     )
     
     let prefix: String = "/\(configuration.apiVersion)/\(self.resource)/"

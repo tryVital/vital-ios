@@ -67,16 +67,6 @@ class VitalHealthKitStorage: AnchorStorage {
     for key in storage.dump().keys where key.hasPrefix(prefix) { storage.remove(key) }
   }
 
-  func resetHistoricalSync() {
-    for resource in VitalResource.all {
-      for key in resource.storageReadKeys { storage.remove(key) }
-    }
-    for key in storage.dump().keys where key.hasPrefix(anchorPrefix) || key.hasPrefix(anchorsPrefix)
-      || key.hasPrefix(datePrefix) || key.hasPrefix("history/") || key.hasPrefix("history-state/") {
-      storage.remove(key)
-    }
-  }
-
   func markHistoricalStageDone(for resource: RemappedVitalResource) {
     storage.flagResource(resource.wrapped)
   }

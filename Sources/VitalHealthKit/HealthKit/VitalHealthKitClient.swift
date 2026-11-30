@@ -897,7 +897,7 @@ extension VitalHealthKitClient {
       SyncProgressStore.shared.recordSync(syncID, .revalidatingSyncState)
     }
 
-    var previousState = storage.getLocalSyncState()
+    let previousState = storage.getLocalSyncState()
     let configuration = await configuration.get()
 
     let authState = try await authorizationState(store: self.store)
@@ -922,15 +922,9 @@ extension VitalHealthKitClient {
         tzinfo: TimeZone.current.identifier,
         requestStartDate: proposedStart,
         requestEndDate: now,
-        grantedPermissions: grantedPermissions,
-        supportsHistoricalProgress: configuration.mode.isAutomatic && (previousState == nil || previousState?.historicalPullId != nil)
+        grantedPermissions: grantedPermissions
       )
     )
-
-    if previousState?.sampleQueryHistory == true, let pullId = backendState.historicalPullId, pullId != previousState?.historicalPullId {
-      storage.resetHistoricalSync()
-      previousState = nil
-    }
 
     var state = LocalSyncState(
       status: backendState.status,
@@ -954,11 +948,10 @@ extension VitalHealthKitClient {
       expiresAt: Date().addingTimeInterval(Double(backendState.expiresIn ?? 14400)),
 
       reportingInterval: backendState.reportingInterval ?? previousState?.reportingInterval,
-      params: backendState.healthKitParams ?? UserSDKHealthKitParams.default,
-      historicalPullId: backendState.historicalPullId ?? (backendState.status == .paused ? previousState?.historicalPullId : nil)
+      params: backendState.healthKitParams ?? UserSDKHealthKitParams.default
     )
 
-    state.sampleQueryHistory = previousState?.sampleQueryHistory ?? (configuration.mode.isAutomatic && backendState.historicalPullId != nil)
+    state.sampleQueryHistory = previousState?.sampleQueryHistory ?? configuration.mode.isAutomatic
     try storage.setLocalSyncState(state)
     _connectionStatusDidChange.send(())
 
@@ -993,7 +986,7 @@ extension VitalHealthKitClient {
     || resource.wrapped == .profile
 
     let currentEnd = state.ingestionEnd ?? Date()
-    let historyEnd = state.historicalPullId == nil ? currentEnd : state.historicalEndDate
+    let historyEnd = state.sampleQueryHistory ? state.historicalEndDate : currentEnd
     let historicalStart = state.historicalStartDate(for: resource.wrapped)
     let dailyStart = state.sampleQueryHistory ? max(historicalStart, Date.dateAgo(state.historicalStageAnchor, days: 30)) : historicalStart
     let query = (hasCompletedHistoricalStage ? dailyStart : historicalStart) ..< (hasCompletedHistoricalStage ? currentEnd : historyEnd)
@@ -1007,7 +1000,7 @@ extension VitalHealthKitClient {
           rangeStart: query.lowerBound,
           rangeEnd: query.upperBound,
           backfillType: resource.wrapped.backfillType,
-          historicalPullId: state.historicalPullId
+          supportsHistoricalProgress: state.sampleQueryHistory
         )
       )
     }
@@ -1142,9 +1135,9 @@ extension VitalHealthKitClient {
         let saved = try storage.historicalBackfill(for: resource)
         let zone = saved.flatMap { TimeZone(identifier: $0.timeZone) } ?? .current
         guard let candidate = HistoricalBackfill.make(state: state, resource: resource.wrapped == .workoutStream ? .workout : resource.wrapped, permissions: permissions, timeZone: zone) else { continue }
-        if saved?.pullId == candidate.pullId && saved?.completed == true {
+        if saved?.completed == true {
           storage.markHistoricalStageDone(for: resource)
-        } else if saved?.pullId != candidate.pullId || saved?.permissions != permissions || saved?.historyStart != candidate.historyStart || saved?.historyEnd != candidate.historyEnd {
+        } else if saved == nil || saved?.permissions != permissions || saved?.historyStart != candidate.historyStart || saved?.historyEnd != candidate.historyEnd {
           // Save the domain first: an interrupted reset repeats this window, never skips it.
           try storage.setHistoricalBackfill(candidate, for: resource)
           storage.clearHistoricalCursors(for: resource)
@@ -1403,7 +1396,7 @@ extension VitalHealthKitClient {
           backfill.flatMap { TimeZone(identifier: $0.timeZone) } ?? TimeZone.current,
           // Is final chunk?
           !hasMore && (backfill?.isFinal ?? true) && (backfill == nil || reportsProgress),
-          backfill?.upload(isLastBatch: !hasMore, reportsProgress: reportsProgress) ?? (instruction.stage == .historical ? state.historicalPullId.map { SDKHistoricalUpload(historicalPullId: $0) } : nil)
+          backfill?.chunk(isLastBatch: !hasMore, reportsProgress: reportsProgress)
         )
         didPost = true
       } else {
@@ -1553,12 +1546,11 @@ extension VitalHealthKitClient {
 
         case .success:
           if var window = backfill {
-            guard storage.getLocalSyncState()?.historicalPullId == window.pullId else {
-              progressStore.recordError(syncID, URLError(.cancelled), context: "Superseded history")
-              return false
-            }
-            window.advance()
             do {
+              guard try storage.historicalBackfill(for: remappedResource)?.generation == window.generation else {
+                throw CancellationError()
+              }
+              window.advance()
               try self.storage.setHistoricalBackfill(window, for: remappedResource)
               self.storage.clearHistoricalCursors(for: remappedResource)
             } catch {

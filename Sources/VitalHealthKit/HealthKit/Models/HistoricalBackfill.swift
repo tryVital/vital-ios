@@ -4,7 +4,6 @@ import VitalCore
 /// A durable historical query domain, independent of the daily HealthKit anchor.
 struct HistoricalBackfill: Codable {
   var generation = UUID()
-  let pullId: UUID
   let historyStart: Date
   let historyEnd: Date
   let recentStart: Date
@@ -31,14 +30,14 @@ struct HistoricalBackfill: Codable {
   var emitsProgress: Bool { historyStart < Date.dateAgo(historyEnd, days: 30) }
 
   static func make(state: LocalSyncState, resource: VitalResource, permissions: [String], timeZone: TimeZone = .current) -> HistoricalBackfill? {
-    guard state.sampleQueryHistory, let pullId = state.historicalPullId else { return nil }
+    guard state.sampleQueryHistory else { return nil }
     let start = state.historicalStartDate(for: resource)
     let end = state.historicalEndDate
     guard start < end else { return nil }
     var calendar = Calendar(identifier: .gregorian)
     calendar.timeZone = timeZone
     let recent = calendar.date(byAdding: .day, value: -29, to: calendar.startOfDay(for: end))!
-    return HistoricalBackfill(pullId: pullId, historyStart: start, historyEnd: end,
+    return HistoricalBackfill(historyStart: start, historyEnd: end,
       recentStart: max(start, recent), timeZone: timeZone.identifier, permissions: permissions,
       logStart: Date(), windowEnd: end)
   }
@@ -47,15 +46,14 @@ struct HistoricalBackfill: Codable {
     if isFinal { completed = true } else { windowEnd = windowStart }
   }
 
-  func upload(isLastBatch: Bool, reportsProgress: Bool = true) -> SDKHistoricalUpload {
+  func chunk(isLastBatch: Bool, reportsProgress: Bool = true) -> SDKHistoricalChunk? {
     let formatter = DateFormatter()
     formatter.locale = Locale(identifier: "en_US_POSIX")
     formatter.calendar = calendar
     formatter.timeZone = calendar.timeZone
     formatter.dateFormat = "yyyy-MM-dd"
-    let chunk = isRecent && emitsProgress ? SDKHistoricalChunk(
+    return isRecent && emitsProgress ? SDKHistoricalChunk(
       startDate: formatter.string(from: windowStart), endDate: formatter.string(from: windowEnd),
       isLastBatch: isLastBatch && reportsProgress) : nil
-    return SDKHistoricalUpload(historicalPullId: pullId, historicalChunk: chunk)
   }
 }

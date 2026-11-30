@@ -1,7 +1,6 @@
 import Foundation
 
 public struct TaggedPayload: Encodable {
-  public let historicalPullId: UUID?
   public let historicalChunk: SDKHistoricalChunk?
   public let stage: String
   public let startDate: Date?
@@ -17,10 +16,9 @@ public struct TaggedPayload: Encodable {
     provider: Provider.Slug = .manual,
     data: VitalAnyEncodable,
     isFinalChunk: Bool = true,
-    historicalUpload: SDKHistoricalUpload? = nil
+    historicalChunk: SDKHistoricalChunk? = nil
   ) {
-    self.historicalPullId = historicalUpload?.historicalPullId
-    self.historicalChunk = historicalUpload?.historicalChunk
+    self.historicalChunk = historicalChunk
     self.provider = provider
     self.data = data
     self.timeZone = timeZone.identifier
@@ -75,15 +73,5 @@ public struct SDKHistoricalChunk: Encodable {
     self.startDate = startDate
     self.endDate = endDate
     self.isLastBatch = isLastBatch
-  }
-}
-
-public struct SDKHistoricalUpload {
-  public let historicalPullId: UUID
-  public let historicalChunk: SDKHistoricalChunk?
-
-  public init(historicalPullId: UUID, historicalChunk: SDKHistoricalChunk? = nil) {
-    self.historicalPullId = historicalPullId
-    self.historicalChunk = historicalChunk
   }
 }

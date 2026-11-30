@@ -494,7 +494,7 @@ extension VitalHealthKitStore {
 }
 
 struct VitalClientProtocol {
-  var post: (ProcessedResourceData, TaggedPayload.Stage, Provider.Slug, TimeZone, Bool, SDKHistoricalUpload?) async throws -> Void
+  var post: (ProcessedResourceData, TaggedPayload.Stage, Provider.Slug, TimeZone, Bool, SDKHistoricalChunk?) async throws -> Void
   var checkConnectedSource: (Provider.Slug, [String]?) async throws -> Void
   var sdkStateSync: (UserSDKSyncStateBody) async throws -> UserSDKSyncStateResponse
   var sdkStartHistoricalStage: (UserSDKHistoricalStageBeginBody) async throws -> Void
@@ -503,7 +503,7 @@ struct VitalClientProtocol {
 
 extension VitalClientProtocol {
   static var live: VitalClientProtocol {
-    .init { data, stage, provider, timeZone, isFinalChunk, historicalUpload in
+    .init { data, stage, provider, timeZone, isFinalChunk, historicalChunk in
       switch data {
         case let .summary(summaryData):
           try await VitalClient.shared.summary.post(
@@ -512,7 +512,7 @@ extension VitalClientProtocol {
             provider: provider,
             timeZone: timeZone,
             isFinalChunk: isFinalChunk,
-            historicalUpload: historicalUpload
+            historicalChunk: historicalChunk
           )
         case let .timeSeries(timeSeriesData):
           try await VitalClient.shared.timeSeries.post(
@@ -521,7 +521,7 @@ extension VitalClientProtocol {
             provider: provider,
             timeZone: timeZone,
             isFinalChunk: isFinalChunk,
-            historicalUpload: historicalUpload
+            historicalChunk: historicalChunk
           )
       }
     } checkConnectedSource: { provider, grantedPermissions in

@@ -32,7 +32,6 @@ extension UserSDKHealthKitParams {
 }
 
 internal struct LocalSyncState: Codable {
-  let historicalPullId: UUID?
   var sampleQueryHistory: Bool = false
   let status: Status?
   
@@ -49,8 +48,7 @@ internal struct LocalSyncState: Codable {
 
   var params: UserSDKHealthKitParams
 
-  init(status: Status?, historicalStageAnchor: Date, defaultDaysToBackfill: Int, teamDataPullPreferences: TeamDataPullPreferences?, ingestionStart: Date, ingestionEnd: Date?, perDeviceActivityTS: Bool, expiresAt: Date, reportingInterval: Double?, params: UserSDKHealthKitParams, historicalPullId: UUID? = nil) {
-    self.historicalPullId = historicalPullId
+  init(status: Status?, historicalStageAnchor: Date, defaultDaysToBackfill: Int, teamDataPullPreferences: TeamDataPullPreferences?, ingestionStart: Date, ingestionEnd: Date?, perDeviceActivityTS: Bool, expiresAt: Date, reportingInterval: Double?, params: UserSDKHealthKitParams) {
     self.status = status
     self.historicalStageAnchor = historicalStageAnchor
     self.defaultDaysToBackfill = defaultDaysToBackfill
@@ -66,7 +64,6 @@ internal struct LocalSyncState: Codable {
   init(from decoder: any Decoder) throws {
     let container = try decoder.container(keyedBy: CodingKeys.self)
     self.sampleQueryHistory = try container.decodeIfPresent(Bool.self, forKey: .sampleQueryHistory) ?? false
-    self.historicalPullId = try container.decodeIfPresent(UUID.self, forKey: .historicalPullId)
     self.status = try container.decodeIfPresent(Status.self, forKey: .status)
     self.historicalStageAnchor = try container.decode(Date.self, forKey: .historicalStageAnchor)
     self.defaultDaysToBackfill = try container.decode(Int.self, forKey: .defaultDaysToBackfill)
