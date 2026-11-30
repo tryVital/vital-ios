@@ -1129,7 +1129,8 @@ extension VitalHealthKitClient {
     while !historicalSerializer.tryTo(.enable) {
       try await historicalSerializer.parkIfNeeded()
     }
-    defer { _ = historicalSerializer.tryTo(.disable) }
+    var holdsSerializer = true
+    defer { if holdsSerializer { _ = historicalSerializer.tryTo(.disable) } }
     while true {
       try Task.checkCancellation()
       let state = try await getLocalSyncState(syncID: nil)
@@ -1156,7 +1157,13 @@ extension VitalHealthKitClient {
         if $0.1.windowEnd != $1.1.windowEnd { return $0.1.windowEnd > $1.1.windowEnd }
         return $0.0.wrapped.priority < $1.0.wrapped.priority
       }
-      guard let (resource, before) = pending.first else { return true }
+      guard let (resource, before) = pending.first else {
+        // Release before ordinary sync: workout uploads can start stream sync.
+        _ = historicalSerializer.tryTo(.disable)
+        holdsSerializer = false
+        for resource in resources { await sync(resource, tags) }
+        return true
+      }
       let waitsForStreams = resource.wrapped == .workout && state.params.workoutStream
         && resources.contains(VitalHealthKitStore.remapResource(.workoutStream))
       await sync(resource, tags, historicalWindowOnly: true, reportsProgress: !waitsForStreams)
@@ -1282,13 +1289,13 @@ extension VitalHealthKitClient {
     let backfill: HistoricalBackfill?
 
     do {
-      let (fullInstruction, localState) = try await computeSyncInstruction(remappedResource, syncID: syncID)
-      state = localState
       backfill = historicalWindowOnly ? try storage.historicalBackfill(for: remappedResource) : nil
-      instruction = backfill.map { SyncInstruction(stage: .historical, query: $0.query) } ?? fullInstruction
       if let backfill = backfill {
         syncID = SyncProgress.SyncID(resource: resource, tags: tags.union([.historicalStage]), start: backfill.logStart)
       }
+      let (fullInstruction, localState) = try await computeSyncInstruction(remappedResource, syncID: syncID)
+      state = localState
+      instruction = backfill.map { SyncInstruction(stage: .historical, query: $0.query) } ?? fullInstruction
 
       if instruction.stage == .historical {
         syncID.tags.insert(.historicalStage)

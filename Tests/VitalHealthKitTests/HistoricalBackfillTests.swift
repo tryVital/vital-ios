@@ -195,4 +195,46 @@ final class HistoricalBackfillTests: XCTestCase {
     XCTAssertGreaterThan(updated.historicalStageAnchor, original.historicalStageAnchor)
   }
 
+  func testSuccessfulHistoryStartsBoundedDailyHandoff() async throws {
+    let storage = VitalHealthKitStorage(storage: .debug)
+    let local = state()
+    try storage.setLocalSyncState(local)
+    var store = VitalHealthKitStore.debug
+    store.authorizationState = { _ in ([.body: true], [:], []) }
+    var daily: [Range<Date>] = []
+    store.readResource = { _, instruction, _, _ in
+      if instruction.stage == .daily { daily.append(instruction.query) }
+      return (nil, [])
+    }
+    var backend = VitalClientProtocol.debug
+    backend.sdkStartHistoricalStage = { _ in }
+    let client = VitalHealthKitClient(configuration: .init(value: .init()), store: store, storage: storage, vitalClient: backend)
+    let completed = try await client.syncHistoricalWindows([])
+    XCTAssertTrue(completed)
+    XCTAssertEqual(daily.count, 1)
+    XCTAssertEqual(daily.first?.lowerBound, Date.dateAgo(local.historicalStageAnchor, days: 30))
+  }
+
+  func testStageRegistrationFailureStaysInHistoricalLogOnRetry() async throws {
+    let storage = VitalHealthKitStorage(storage: .debug)
+    try storage.setLocalSyncState(state())
+    var store = VitalHealthKitStore.debug
+    store.authorizationState = { _ in ([.body: true], [:], []) }
+    store.readResource = { _, _, _, _ in (nil, []) }
+    var fail = true
+    var backend = VitalClientProtocol.debug
+    backend.sdkStartHistoricalStage = { _ in if fail { throw URLError(.networkConnectionLost) } }
+    let client = VitalHealthKitClient(configuration: .init(value: .init()), store: store, storage: storage, vitalClient: backend)
+    let failed = try await client.syncHistoricalWindows([])
+    XCTAssertFalse(failed)
+    let saved = try XCTUnwrap(storage.historicalBackfill(for: VitalHealthKitStore.remapResource(.body)))
+    fail = false
+    let retried = try await client.syncHistoricalWindows([])
+    XCTAssertTrue(retried)
+    let logs = SyncProgressStore.shared.get().backfillTypes[VitalResource.body.backfillType]?.syncs.filter { $0.start == saved.logStart }
+    XCTAssertEqual(logs?.count, 1)
+    XCTAssertTrue(logs?.first?.statuses.contains(where: { $0.type == .error }) == true)
+    XCTAssertEqual(logs?.first?.lastStatus, .completed)
+  }
+
 }
