@@ -1171,7 +1171,7 @@ extension VitalHealthKitClient {
     }
   }
 
-  private func sync(
+  func sync(
     _ remappedResource: RemappedVitalResource,
     _ tags: Set<SyncContextTag>,
     historicalWindowOnly: Bool = false,
@@ -1197,6 +1197,9 @@ extension VitalHealthKitClient {
 
     if !historicalWindowOnly && configuration.value?.mode.isAutomatic == true && !storage.historicalStageDone(for: remappedResource) && resource != .profile {
       do {
+        if let backfill = try storage.historicalBackfill(for: remappedResource) {
+          syncID = SyncProgress.SyncID(resource: resource, tags: tags.union([.historicalStage]), start: backfill.logStart)
+        }
         if try await getLocalSyncState(syncID: nil).sampleQueryHistory {
           _ = try await syncHistoricalWindows(tags)
           return
