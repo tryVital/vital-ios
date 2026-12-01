@@ -341,4 +341,29 @@ final class HistoricalBackfillTests: XCTestCase {
       XCTAssertTrue(storage.historicalStageDone(for: resource))
     }
   }
+  func testFailedFinalStreamsDoNotStartWorkoutDailyFollowup() async throws {
+    let storage = VitalHealthKitStorage(storage: .debug)
+    try storage.setLocalSyncState(state(days: 7))
+    var store = VitalHealthKitStore.debug
+    store.authorizationState = { _ in ([.workout: true, .workoutStream: true], [:], []) }
+    var dailyWorkouts = 0
+    var streamAttempts = 0
+    store.readResource = { resource, instruction, _, _ in
+      if resource.wrapped == .workoutStream {
+        streamAttempts += 1
+        throw URLError(.networkConnectionLost)
+      }
+      if instruction.stage == .daily { dailyWorkouts += 1 }
+      return (.summary(.workout(WorkoutPatch(workouts: []))), [])
+    }
+    var backend = VitalClientProtocol.debug
+    backend.sdkStartHistoricalStage = { _ in }
+    let client = VitalHealthKitClient(configuration: .init(value: .init()), store: store, storage: storage, vitalClient: backend)
+    let completed = try await client.syncHistoricalWindows([])
+    XCTAssertFalse(completed)
+    XCTAssertTrue(storage.historicalStageDone(for: VitalHealthKitStore.remapResource(.workout)))
+    XCTAssertFalse(storage.historicalStageDone(for: VitalHealthKitStore.remapResource(.workoutStream)))
+    XCTAssertEqual(streamAttempts, 1)
+    XCTAssertEqual(dailyWorkouts, 0)
+  }
 }

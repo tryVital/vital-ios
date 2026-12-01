@@ -1161,7 +1161,7 @@ extension VitalHealthKitClient {
         // Release before ordinary sync: workout uploads can start stream sync.
         _ = historicalSerializer.tryTo(.disable)
         holdsSerializer = false
-        for resource in resources where storage.historicalStageDone(for: resource) { await sync(resource, tags) }
+        for resource in resources where !failed.contains(resource) && storage.historicalStageDone(for: resource) { await sync(resource, tags) }
         return failed.isEmpty
       }
       let waitsForStreams = resource.wrapped == .workout && state.params.workoutStream
