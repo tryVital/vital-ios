@@ -1123,6 +1123,7 @@ extension VitalHealthKitClient {
       try await historicalSerializer.parkIfNeeded()
     }
     var holdsSerializer = true
+    var failed = Set<RemappedVitalResource>()
     defer { if holdsSerializer { _ = historicalSerializer.tryTo(.disable) } }
     while true {
       try Task.checkCancellation()
@@ -1131,10 +1132,16 @@ extension VitalHealthKitClient {
       let authorization = try await authorizationState(store: store)
       let permissions = (grantedPermissions(from: authorization.askedPermissions) ?? []).sorted()
       let resources = authorization.activeResources.filter { $0.wrapped != .profile && ($0.wrapped != .workoutStream || state.params.workoutStream) }
-      for resource in resources where !storage.historicalStageDone(for: resource) {
+      for resource in resources where !failed.contains(resource) && !storage.historicalStageDone(for: resource) {
         let saved = try storage.historicalBackfill(for: resource)
         let zone = saved.flatMap { TimeZone(identifier: $0.timeZone) } ?? .current
-        guard let candidate = HistoricalBackfill.make(state: state, resource: resource.wrapped == .workoutStream ? .workout : resource.wrapped, permissions: permissions, timeZone: zone) else { continue }
+        guard let candidate = HistoricalBackfill.make(state: state, resource: resource.wrapped == .workoutStream ? .workout : resource.wrapped, permissions: permissions, timeZone: zone) else {
+          storage.clearHistoricalBackfill(for: resource)
+          failed.insert(resource)
+          let syncID = SyncProgress.SyncID(resource: resource.wrapped, tags: tags.union([.historicalStage]), start: saved?.logStart ?? Date())
+          SyncProgressStore.shared.recordError(syncID, VitalHealthKitClientError.invalidInterval(state.historicalStartDate(for: resource.wrapped), state.historicalEndDate, context: "Historical windows"), context: "Historical windows")
+          continue
+        }
         if saved?.completed == true {
           storage.markHistoricalStageDone(for: resource)
         } else if saved == nil || saved?.permissions != permissions || saved?.historyStart != candidate.historyStart || saved?.historyEnd != candidate.historyEnd {
@@ -1144,7 +1151,7 @@ extension VitalHealthKitClient {
         }
       }
       let pending = try resources.compactMap { resource -> (RemappedVitalResource, HistoricalBackfill)? in
-        guard !storage.historicalStageDone(for: resource), let backfill = try storage.historicalBackfill(for: resource), !backfill.completed else { return nil }
+        guard !failed.contains(resource), !storage.historicalStageDone(for: resource), let backfill = try storage.historicalBackfill(for: resource), !backfill.completed else { return nil }
         return (resource, backfill)
       }.sorted {
         if $0.1.windowEnd != $1.1.windowEnd { return $0.1.windowEnd > $1.1.windowEnd }
@@ -1154,13 +1161,21 @@ extension VitalHealthKitClient {
         // Release before ordinary sync: workout uploads can start stream sync.
         _ = historicalSerializer.tryTo(.disable)
         holdsSerializer = false
-        for resource in resources { await sync(resource, tags) }
-        return true
+        for resource in resources where storage.historicalStageDone(for: resource) { await sync(resource, tags) }
+        return failed.isEmpty
       }
       let waitsForStreams = resource.wrapped == .workout && state.params.workoutStream
         && resources.contains(VitalHealthKitStore.remapResource(.workoutStream))
       await sync(resource, tags, historicalWindowOnly: true, reportsProgress: !waitsForStreams)
-      guard let after = try storage.historicalBackfill(for: resource), after.completed || after.windowEnd != before.windowEnd else { return false }
+      guard let after = try storage.historicalBackfill(for: resource), after.completed || after.windowEnd != before.windowEnd else {
+        failed.insert(resource)
+        // Summaries and enabled streams share a window's completion milestone.
+        if resource.wrapped == .workout || resource.wrapped == .workoutStream {
+          failed.insert(VitalHealthKitStore.remapResource(.workout))
+          failed.insert(VitalHealthKitStore.remapResource(.workoutStream))
+        }
+        continue
+      }
     }
   }
 
@@ -1338,7 +1353,7 @@ extension VitalHealthKitClient {
           workoutStream: state.params.workoutStream,
           workoutHeartRate: state.params.workoutHeartRate,
           workoutStreamConcurrency: state.params.workoutStreamConcurrency,
-          sleepContextBounds: state.sampleQueryHistory ? state.historicalStartDate(for: resource) ..< (state.ingestionEnd ?? Date()) : nil,
+          sleepContextBounds: state.sampleQueryHistory ? state.ingestionStart ..< (state.ingestionEnd ?? Date()) : nil,
           timeZone: backfill.flatMap { TimeZone(identifier: $0.timeZone) }
         )
       )
