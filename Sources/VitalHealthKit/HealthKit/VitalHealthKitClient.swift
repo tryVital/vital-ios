@@ -1124,6 +1124,14 @@ extension VitalHealthKitClient {
     }
     var holdsSerializer = true
     var failed = Set<RemappedVitalResource>()
+    func excludeFailedResource(_ resource: RemappedVitalResource) {
+      failed.insert(resource)
+      // Summaries and enabled streams share a window's completion milestone.
+      if resource.wrapped == .workout || resource.wrapped == .workoutStream {
+        failed.insert(VitalHealthKitStore.remapResource(.workout))
+        failed.insert(VitalHealthKitStore.remapResource(.workoutStream))
+      }
+    }
     defer { if holdsSerializer { _ = historicalSerializer.tryTo(.disable) } }
     while true {
       try Task.checkCancellation()
@@ -1137,7 +1145,7 @@ extension VitalHealthKitClient {
         let zone = saved.flatMap { TimeZone(identifier: $0.timeZone) } ?? .current
         guard let candidate = HistoricalBackfill.make(state: state, resource: resource.wrapped == .workoutStream ? .workout : resource.wrapped, permissions: permissions, timeZone: zone) else {
           storage.clearHistoricalBackfill(for: resource)
-          failed.insert(resource)
+          excludeFailedResource(resource)
           let syncID = SyncProgress.SyncID(resource: resource.wrapped, tags: tags.union([.historicalStage]), start: saved?.logStart ?? Date())
           SyncProgressStore.shared.recordError(syncID, VitalHealthKitClientError.invalidInterval(state.historicalStartDate(for: resource.wrapped), state.historicalEndDate, context: "Historical windows"), context: "Historical windows")
           continue
@@ -1168,12 +1176,7 @@ extension VitalHealthKitClient {
         && resources.contains(VitalHealthKitStore.remapResource(.workoutStream))
       await sync(resource, tags, historicalWindowOnly: true, reportsProgress: !waitsForStreams)
       guard let after = try storage.historicalBackfill(for: resource), after.completed || after.windowEnd != before.windowEnd else {
-        failed.insert(resource)
-        // Summaries and enabled streams share a window's completion milestone.
-        if resource.wrapped == .workout || resource.wrapped == .workoutStream {
-          failed.insert(VitalHealthKitStore.remapResource(.workout))
-          failed.insert(VitalHealthKitStore.remapResource(.workoutStream))
-        }
+        excludeFailedResource(resource)
         continue
       }
     }
