@@ -462,23 +462,26 @@ final class HistoricalBackfillTests: XCTestCase {
     var store = VitalHealthKitStore.debug
     store.authorizationState = { _ in ([.body: true], [:], []) }
     store.readResource = { _, _, _, _ in
-      reads += 1
-      if reads == 1 {
+      let firstRead = await MainActor.run { reads += 1; return reads == 1 }
+      if firstRead {
         try await withCancellationAwareContinuation { blocked.set(value: $0) }
       }
       return (nil, [])
     }
     var backend = VitalClientProtocol.debug
     var recent = 0
-    backend.post = { _, _, _, _, _, chunk in if chunk?.isLastBatch == true { recent += 1 } }
+    backend.post = { _, _, _, _, _, chunk in
+      if chunk?.isLastBatch == true { await MainActor.run { recent += 1 } }
+    }
     backend.sdkStartHistoricalStage = { _ in }
     let client = VitalHealthKitClient(configuration: .init(value: .init()), store: store, storage: storage, vitalClient: backend)
     await client.sync(resource, [.healthKit])
-    await waitUntil { blocked.value != nil }
+    await waitUntil { !blocked.isNil() }
     XCTAssertFalse(storage.historicalStageDone(for: resource))
     await client.sync(resource, [.healthKit])
     XCTAssertEqual(reads, 1)
-    blocked.value?.resume(returning: ())
+    let continuation = try XCTUnwrap(blocked.clean())
+    continuation.resume(returning: ())
     await waitUntil { storage.historicalStageDone(for: resource) }
     XCTAssertEqual(recent, 1)
     try await Task.sleep(nanoseconds: 50_000_000)
