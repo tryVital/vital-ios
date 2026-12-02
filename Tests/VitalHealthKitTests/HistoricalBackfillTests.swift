@@ -216,23 +216,73 @@ final class HistoricalBackfillTests: XCTestCase {
   }
 
   func testSuccessfulHistoryStartsBoundedDailyHandoff() async throws {
-    let storage = VitalHealthKitStorage(storage: .debug)
-    let local = state()
-    try storage.setLocalSyncState(local)
-    var store = VitalHealthKitStore.debug
-    store.authorizationState = { _ in ([.body: true], [:], []) }
-    var daily: [Range<Date>] = []
-    store.readResource = { _, instruction, _, _ in
-      if instruction.stage == .daily { daily.append(instruction.query) }
-      return (nil, [])
+    for days in [3, 7, 90] {
+      let storage = VitalHealthKitStorage(storage: .debug)
+      let local = state(days: days)
+      try storage.setLocalSyncState(local)
+      var store = VitalHealthKitStore.debug
+      store.authorizationState = { _ in ([.body: true], [:], []) }
+      var daily: [Range<Date>] = []
+      store.readResource = { _, instruction, _, _ in
+        if instruction.stage == .daily { daily.append(instruction.query) }
+        return (nil, [])
+      }
+      var backend = VitalClientProtocol.debug
+      backend.sdkStartHistoricalStage = { body in XCTAssertTrue(body.supportsHistoricalProgress) }
+      let client = VitalHealthKitClient(configuration: .init(value: .init()), store: store, storage: storage, vitalClient: backend)
+      let completed = try await client.syncHistoricalWindows([])
+      XCTAssertTrue(completed)
+      XCTAssertEqual(daily.count, 1)
+      let cutoff = max(local.historicalStartDate(for: .body), Date.dateAgo(local.historicalStageAnchor, days: 7))
+      XCTAssertEqual(daily.first?.lowerBound, cutoff)
+      await client.sync(VitalHealthKitStore.remapResource(.body), [])
+      XCTAssertEqual(daily.count, 2)
+      XCTAssertEqual(daily.last?.lowerBound, cutoff)
+      try storage.setLocalSyncState(state(days: days, ingestionEnd: cutoff.addingTimeInterval(-1)))
+      await client.sync(VitalHealthKitStore.remapResource(.body), [])
+      XCTAssertEqual(daily.count, 2)
     }
-    var backend = VitalClientProtocol.debug
-    backend.sdkStartHistoricalStage = { body in XCTAssertTrue(body.supportsHistoricalProgress) }
-    let client = VitalHealthKitClient(configuration: .init(value: .init()), store: store, storage: storage, vitalClient: backend)
-    let completed = try await client.syncHistoricalWindows([])
-    XCTAssertTrue(completed)
-    XCTAssertEqual(daily.count, 1)
-    XCTAssertEqual(daily.first?.lowerBound, Date.dateAgo(local.historicalStageAnchor, days: 30))
+  }
+
+  func testIngestionEndAtOrBeforeDailyCutoffSkipsReadsAfterHistory() async throws {
+    let cutoff = Date.dateAgo(state().historicalStageAnchor, days: 7)
+    for offset: TimeInterval in [-1, 0, 1] {
+      let storage = VitalHealthKitStorage(storage: .debug)
+      let end = cutoff.addingTimeInterval(offset)
+      try storage.setLocalSyncState(state(ingestionEnd: end))
+      let resource = VitalHealthKitStore.remapResource(.body)
+      var daily: [Range<Date>] = []
+      var store = VitalHealthKitStore.debug
+      store.authorizationState = { _ in ([.body: true], [:], []) }
+      store.readResource = { _, instruction, _, _ in
+        if instruction.stage == .daily {
+          daily.append(instruction.query)
+          XCTAssertEqual(instruction.query.lowerBound, cutoff)
+          XCTAssertEqual(instruction.query.upperBound, end)
+        }
+        return (nil, [])
+      }
+      var finalMarkers = 0
+      var backend = VitalClientProtocol.debug
+      backend.sdkStartHistoricalStage = { _ in }
+      backend.post = { _, stage, _, _, final, _ in
+        if case let .historical(start, actualEnd) = stage {
+          XCTAssertEqual(start, storage.getLocalSyncState()!.historicalStartDate(for: .body))
+          XCTAssertEqual(actualEnd, end)
+        } else {
+          XCTFail("Expected a historical upload")
+        }
+        if final { finalMarkers += 1 }
+      }
+      let client = VitalHealthKitClient(configuration: .init(value: .init()), store: store, storage: storage, vitalClient: backend)
+      let completed = try await client.syncHistoricalWindows([])
+      XCTAssertTrue(completed)
+      XCTAssertTrue(storage.historicalStageDone(for: resource))
+      XCTAssertEqual(finalMarkers, 1)
+      XCTAssertEqual(daily.count, offset > 0 ? 1 : 0)
+      XCTAssertEqual(SyncProgressStore.shared.get().backfillTypes[resource.wrapped.backfillType]?.latestSync?.lastStatus,
+        offset > 0 ? .completed : .noData)
+    }
   }
 
   func testStageRegistrationFailureStaysInHistoricalLogOnRetry() async throws {
@@ -501,6 +551,7 @@ final class HistoricalBackfillTests: XCTestCase {
     store.authorizationState = { _ in ([.body: true], [:], []) }
     store.readResource = { _, instruction, _, _ in
       reads += 1
+      XCTAssertEqual(instruction.stage, reads == 1 ? .historical : .daily)
       XCTAssertEqual(instruction.query.lowerBound, local.historicalStartDate(for: .body))
       return (.summary(.body(BodyPatch(timeZones: [:]))), [])
     }
@@ -512,6 +563,8 @@ final class HistoricalBackfillTests: XCTestCase {
     await client.sync(resource, [.healthKit])
     XCTAssertTrue(storage.historicalStageDone(for: resource))
     XCTAssertEqual(reads, 1)
+    await client.sync(resource, [.healthKit])
+    XCTAssertEqual(reads, 2)
   }
   @MainActor
   func testResetClosesPendingForegroundWorkBeforeAcceptingAnotherRun() async throws {

@@ -995,7 +995,7 @@ extension VitalHealthKitClient {
     let currentEnd = state.ingestionEnd ?? Date()
     let historyEnd = state.sampleQueryHistory ? state.historicalEndDate : currentEnd
     let historicalStart = state.historicalStartDate(for: resource.wrapped)
-    let dailyStart = state.sampleQueryHistory ? max(historicalStart, Date.dateAgo(state.historicalStageAnchor, days: 30)) : historicalStart
+    let dailyStart = state.sampleQueryHistory ? min(currentEnd, max(historicalStart, Date.dateAgo(state.historicalStageAnchor, days: 7))) : historicalStart
     let query = (hasCompletedHistoricalStage ? dailyStart : historicalStart) ..< (hasCompletedHistoricalStage ? currentEnd : historyEnd)
 
     let instruction = SyncInstruction(stage: hasCompletedHistoricalStage ? .daily : .historical, query: query)
@@ -1415,6 +1415,14 @@ extension VitalHealthKitClient {
     progressReporter.syncBegin(syncID)
 
     VitalLogger.healthKit.info("[\(description)] \(instruction)", source: "Sync")
+
+    // An ingestion end before the fixed cutoff leaves no permitted daily interval.
+    if state.sampleQueryHistory && instruction.stage == .daily && instruction.query.isEmpty {
+      progressStore.recordSync(syncID, .noData)
+      _status.send(.nothingToSync(resource))
+      await syncEnded(success: true)
+      return
+    }
 
     // Signal syncing (so the consumer can convey it to the user)
     _status.send(.syncing(resource))
