@@ -12,6 +12,10 @@ final class SyncProgressStoreTests: XCTestCase {
     try assertRecordedError(VitalKeychainError.interactionNotAllowed, status: .expectedError)
   }
 
+  func testSignOutInProgressIsExpectedError() throws {
+    try assertRecordedError(VitalClient.Error.notConfigured, status: .expectedError)
+  }
+
   func testNotSignedInRemainsError() throws {
     try assertRecordedError(VitalJWTAuthError.notSignedIn, status: .error)
   }

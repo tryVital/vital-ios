@@ -13,6 +13,7 @@ final class VitalJWTSessionTests: XCTestCase {
   private let sdkEnvironment = Environment.sandbox(.us)
   private var previousSecureStorage: VitalSecureStorage!
   private var previousStartupStorage: SDKStartupParamsStorage!
+  private var previousLegacyJWTGistStorage: LegacyJWTGistStorage!
   private var previousClient: VitalClient!
   private var session: URLSession!
   private var auth: VitalJWTAuth!
@@ -22,6 +23,7 @@ final class VitalJWTSessionTests: XCTestCase {
   override func setUp() async throws {
     previousSecureStorage = Current.secureStorage
     previousStartupStorage = Current.startupParamsStorage
+    previousLegacyJWTGistStorage = Current.legacyJWTGistStorage
     previousClient = VitalClient.sharedNoAutoConfig
     state = SessionTestState()
     let state = self.state!
@@ -49,6 +51,9 @@ final class VitalJWTSessionTests: XCTestCase {
     Current.startupParamsStorage = SDKStartupParamsStorage()
     Current.startupParamsStorage.get = { state.lock.withLock { state.params } }
     Current.startupParamsStorage.set = { value in state.lock.withLock { state.params = value } }
+    Current.legacyJWTGistStorage = LegacyJWTGistStorage()
+    Current.legacyJWTGistStorage.get = { state.lock.withLock { state.legacyGist } }
+    Current.legacyJWTGistStorage.set = { value in state.lock.withLock { state.legacyGist = value } }
     let configuration = URLSessionConfiguration.ephemeral
     configuration.protocolClasses = [SessionTestURLProtocol.self]
     session = URLSession(configuration: configuration)
@@ -76,6 +81,7 @@ final class VitalJWTSessionTests: XCTestCase {
     VitalClient.setClient(previousClient)
     Current.secureStorage = previousSecureStorage
     Current.startupParamsStorage = previousStartupStorage
+    Current.legacyJWTGistStorage = previousLegacyJWTGistStorage
   }
 
   func testMissingRecordSameExternalUserSignsOutAndExchangesAgain() async throws {
@@ -104,8 +110,8 @@ final class VitalJWTSessionTests: XCTestCase {
     try seedRecord()
     let original = state.records
     state.locked = true
-    XCTAssertFalse(VitalClient.status.contains(.signedIn))
-    XCTAssertNil(VitalClient.currentUserId)
+    XCTAssertTrue(VitalClient.status.contains(.signedIn))
+    XCTAssertEqual(VitalClient.currentUserId, sdkUserID.uuidString)
     do {
       try await identify()
       XCTFail("Expected inaccessible keychain error")
@@ -154,6 +160,7 @@ final class VitalJWTSessionTests: XCTestCase {
 
   func testLegacyJWTMigrationDefersUntilUnlockWithoutStartupParams() async throws {
     try seedRecord()
+    seedLegacyGist()
     let original = state.records
     state.params = nil
     client.configuration.clean()
@@ -178,10 +185,70 @@ final class VitalJWTSessionTests: XCTestCase {
     XCTAssertEqual(state.params?.userId, sdkUserID)
     XCTAssertEqual(state.params?.authStrategy, .jwt(sdkEnvironment))
     XCTAssertEqual(client.configuration.value?.authStrategy, .jwt(sdkEnvironment))
+    XCTAssertNil(state.legacyGist)
     try await identify()
     XCTAssertEqual(state.cleanupCount, 0)
     XCTAssertEqual(VitalClient.identifiedExternalUser, externalID)
     XCTAssertTrue(VitalClient.status.contains(.signedIn))
+  }
+
+  func testReinstallDoesNotRestoreJWTRecordWithoutLegacyGist() throws {
+    try seedRecord()
+    state.params = nil
+    client.configuration.clean()
+
+    VitalClient.automaticConfiguration()
+    XCTAssertNil(state.params)
+    XCTAssertNil(client.configuration.value)
+    XCTAssertNil(state.records["vital_jwt_auth"])
+    XCTAssertEqual(state.cleanupCount, 0)
+    XCTAssertFalse(VitalClient.status.contains(.signedIn))
+  }
+
+  func testReinstallDoesNotRestoreJWTRecordWithMismatchedLegacyGist() throws {
+    try seedRecord()
+    state.legacyGist = LegacyJWTAuthRecordGist(environment: sdkEnvironment, userId: UUID().uuidString, teamId: teamID)
+    state.params = nil
+    client.configuration.clean()
+
+    VitalClient.automaticConfiguration()
+    XCTAssertNil(state.params)
+    XCTAssertNil(client.configuration.value)
+    XCTAssertNil(state.records["vital_jwt_auth"])
+    XCTAssertNil(state.legacyGist)
+  }
+
+  func testReinstallDetectionDefersUntilUnlock() throws {
+    try seedRecord()
+    let original = state.records
+    state.params = nil
+    client.configuration.clean()
+    state.locked = true
+
+    VitalClient.automaticConfiguration()
+    XCTAssertEqual(state.records, original)
+    XCTAssertEqual(state.deleteCount, 0)
+
+    state.lock.withLock { state.locked = false }
+    NotificationCenter.default.post(name: UIApplication.protectedDataDidBecomeAvailableNotification, object: nil)
+    XCTAssertNil(state.params)
+    XCTAssertNil(client.configuration.value)
+    XCTAssertNil(state.records["vital_jwt_auth"])
+  }
+
+  func testOrphanedJWTRecordDoesNotBlockLegacyAPIKeyMigration() throws {
+    try seedRecord()
+    let restoration = VitalClientRestorationState(configuration: .init(), apiVersion: "v2",
+                                                  apiKey: "test-key", environment: sdkEnvironment, strategy: nil)
+    try Current.secureStorage.set(value: restoration, key: legacyRestorationStateKey)
+    try Current.secureStorage.set(value: sdkUserID.uuidString, key: legacyUserIdKey)
+    state.params = nil
+    client.configuration.clean()
+
+    VitalClient.automaticConfiguration()
+    XCTAssertNil(state.records["vital_jwt_auth"])
+    XCTAssertEqual(state.params?.userId, sdkUserID)
+    XCTAssertEqual(client.configuration.value?.authStrategy, .apiKey("test-key", sdkEnvironment))
   }
 
   func testLegacyAPIKeyMigrationRetriesAfterUnlock() throws {
@@ -246,15 +313,138 @@ final class VitalJWTSessionTests: XCTestCase {
     XCTAssertFalse(VitalClient.status.contains(.signedIn))
   }
 
-  func testFailedCredentialDeletionPreservesSessionAndSkipsCleanup() async throws {
+  func testExplicitSignOutCompletesWhenCredentialDeletionFails() async throws {
     try seedRecord()
-    let original = state.records
     state.rejectDeletes = true
     await client.signOut()
-    XCTAssertEqual(state.records, original)
-    XCTAssertEqual(state.cleanupCount, 0)
+    XCTAssertNotNil(state.records["vital_jwt_auth"])
+    XCTAssertEqual(state.cleanupCount, 1)
+    XCTAssertNil(state.params)
+    XCTAssertNil(client.configuration.value)
+
+    // The undeleted record is an orphan: it must not sign the user back in, and is discarded.
+    state.lock.withLock { state.rejectDeletes = false }
+    VitalClient.automaticConfiguration()
+    XCTAssertNil(state.records["vital_jwt_auth"])
+    XCTAssertNil(state.params)
+    XCTAssertNil(VitalClient.identifiedExternalUser)
+    XCTAssertFalse(VitalClient.status.contains(.signedIn))
+  }
+
+  func testStaleLegacyGistCannotReviveUndeletedRecordAfterSignOut() async throws {
+    // Upgraded from an SDK version that wrote both startup params and the legacy gist.
+    try seedRecord()
+    seedLegacyGist()
+    state.rejectDeletes = true
+    await client.signOut()
+    XCTAssertNil(state.params)
+    XCTAssertNil(state.legacyGist)
+
+    state.lock.withLock { state.rejectDeletes = false }
+    VitalClient.automaticConfiguration()
+    XCTAssertNil(state.records["vital_jwt_auth"])
+    XCTAssertNil(state.params)
+    XCTAssertFalse(VitalClient.status.contains(.signedIn))
+  }
+
+  func testSameUserSignInAfterFailedDeletionExchangesAgain() async throws {
+    try seedRecord()
+    state.rejectDeletes = true
+    await client.signOut()
+    XCTAssertNotNil(state.records["vital_jwt_auth"])
+
+    // The orphan is still undeletable when the same user identifies again.
+    try await identify()
+    XCTAssertEqual(state.authenticateCount, 1)
+    let stored = try XCTUnwrap(state.records["vital_jwt_auth"])
+    let record = try JSONDecoder().decode(SessionTestRecord.self, from: stored)
+    XCTAssertEqual(record.refreshToken, "new-refresh")
     XCTAssertEqual(VitalClient.identifiedExternalUser, externalID)
     XCTAssertTrue(VitalClient.status.contains(.signedIn))
+
+    // The new record is owned by this process: migration must not discard it.
+    state.lock.withLock { state.rejectDeletes = false }
+    state.params = nil
+    client.configuration.clean()
+    VitalClient.automaticConfiguration()
+    XCTAssertNotNil(state.records["vital_jwt_auth"])
+    XCTAssertEqual(state.params?.userId, sdkUserID)
+  }
+
+  func testDeprecatedSignInWhileConfiguredSurvivesRelaunch() async throws {
+    // The SDK is already configured, so `shared` does not run migration during sign-in.
+    state.params = nil
+    XCTAssertNotNil(client.configuration.value)
+    try await VitalClient.signIn(withRawToken: try rawSignInToken())
+    XCTAssertEqual(state.params?.userId, sdkUserID)
+    XCTAssertEqual(state.params?.authStrategy, .jwt(sdkEnvironment))
+
+    // Relaunch: a new process has not authored the record.
+    auth = VitalJWTAuth(session: session)
+    client = VitalClient(storage: VitalCoreStorage(storage: .debug), jwtAuth: auth)
+    VitalClient.setClient(client)
+    VitalClient.automaticConfiguration()
+    XCTAssertNotNil(state.records["vital_jwt_auth"])
+    XCTAssertEqual(client.configuration.value?.authStrategy, .jwt(sdkEnvironment))
+    XCTAssertTrue(VitalClient.status.contains(.signedIn))
+  }
+
+  func testAbandonedRecordIsUnusableDuringFailedSignOut() async throws {
+    try seedRecord()
+    state.rejectDeletes = true
+    let client = self.client!
+    let auth = self.auth!
+    let outcomes = SessionTestEventCount()
+    client.registerSignoutTask {
+      // The record could not be deleted, but this process must no longer use it.
+      do {
+        _ = try await client.getUserId()
+      } catch VitalClient.Error.notConfigured {
+        outcomes.lock.withLock { outcomes.value += 1 }
+      } catch {}
+      do {
+        _ = try await auth.withAccessToken { $0 }
+      } catch VitalClient.Error.notConfigured {
+        outcomes.lock.withLock { outcomes.value += 1 }
+      } catch {}
+    } completion: {}
+
+    await client.signOut()
+    XCTAssertNotNil(state.records["vital_jwt_auth"])
+    XCTAssertEqual(outcomes.lock.withLock { outcomes.value }, 2)
+  }
+
+  func testInFlightWorkDuringSignOutFailsExpectedlyWithoutInvalidation() async throws {
+    try seedRecord()
+    let invalidations = SessionTestEventCount()
+    let observation = auth.statusDidChange.sink { reason in
+      if reason == .userNoLongerValid {
+        invalidations.lock.withLock { invalidations.value += 1 }
+      }
+    }
+    defer { observation.cancel() }
+    let client = self.client!
+    let readings = SessionTestEventCount()
+    client.registerSignoutTask {
+      // Credentials are gone, but startup params remain until pre-sign-out tasks finish.
+      do {
+        _ = try await client.getUserId()
+        XCTFail("Expected in-flight work to fail")
+      } catch {
+        XCTAssertEqual(error as? VitalClient.Error, .notConfigured)
+      }
+      do {
+        _ = try await self.auth.withAccessToken { $0 }
+        XCTFail("Expected in-flight work to fail")
+      } catch {
+        XCTAssertEqual(error as? VitalClient.Error, .notConfigured)
+      }
+      readings.lock.withLock { readings.value += 1 }
+    } completion: {}
+
+    await client.signOut()
+    XCTAssertEqual(readings.lock.withLock { readings.value }, 1)
+    XCTAssertEqual(invalidations.lock.withLock { invalidations.value }, 0)
   }
 
   func testFailedRefreshPersistencePreservesSessionAndRetriesPreviousRefreshToken() async throws {
@@ -332,6 +522,32 @@ final class VitalJWTSessionTests: XCTestCase {
     XCTAssertEqual(state.authenticateCount, 1)
     XCTAssertTrue(VitalClient.status.contains(.signedIn))
     XCTAssertFalse(VitalClient.status.contains(.pendingReauthentication))
+  }
+
+  func testPendingReauthenticationIsStillSignedIn() throws {
+    try seedRecord(pending: true)
+    XCTAssertTrue(VitalClient.status.contains(.signedIn))
+    XCTAssertTrue(VitalClient.status.contains(.pendingReauthentication))
+    XCTAssertEqual(VitalClient.currentUserId, sdkUserID.uuidString)
+  }
+
+  func testLockedKeychainIsStillSignedIn() throws {
+    try seedRecord()
+    state.lock.withLock { state.locked = true }
+    XCTAssertTrue(VitalClient.status.contains(.signedIn))
+    XCTAssertEqual(VitalClient.currentUserId, sdkUserID.uuidString)
+  }
+
+  func testRecordIsServedFromMemoryAfterFirstRead() async throws {
+    try seedRecord()
+    let unlockedToken = try await auth.withAccessToken { $0 }
+    XCTAssertEqual(unlockedToken, "old-access")
+
+    // Once read, the record no longer depends on Keychain availability.
+    state.lock.withLock { state.locked = true }
+    let lockedToken = try await auth.withAccessToken { $0 }
+    XCTAssertEqual(lockedToken, "old-access")
+    XCTAssertTrue(VitalClient.status.contains(.signedIn))
   }
 
   func testValidRecordSameExternalUserIsPreserved() async throws {
@@ -481,6 +697,10 @@ final class VitalJWTSessionTests: XCTestCase {
     try Current.secureStorage.set(value: record, key: "vital_jwt_auth")
   }
 
+  private func seedLegacyGist() {
+    state.legacyGist = LegacyJWTAuthRecordGist(environment: sdkEnvironment, userId: sdkUserID.uuidString, teamId: teamID)
+  }
+
   private func rawSignInToken() throws -> String {
     let header = Data("{\"alg\":\"RS256\",\"typ\":\"JWT\"}".utf8).base64EncodedString()
     let claims = try JSONSerialization.data(withJSONObject: [
@@ -499,6 +719,7 @@ private final class SessionTestState: @unchecked Sendable {
   let lock = NSLock()
   var records: [String: Data] = [:]
   var params: SDKStartupParams?
+  var legacyGist: LegacyJWTAuthRecordGist?
   var locked = false
   var rejectWrites = false
   var rejectDeletes = false

@@ -414,6 +414,19 @@ public enum AuthenticateRequest {
 
     try await jwtAuth.signIn(with: signInToken)
 
+    // Startup params are the install-scoped record of the sign-in. Without them, the Keychain
+    // record is discarded as an orphan by migration on the next launch.
+    // `identifyExternalUser` overwrites them with the external user ID afterwards.
+    let userId = UUID(uuidString: claims.userId)!
+    let existingParams = Current.startupParamsStorage.get()
+    try Current.startupParamsStorage.set(
+      SDKStartupParams(
+        externalUserId: existingParams?.userId == userId ? existingParams?.externalUserId : nil,
+        userId: userId,
+        authStrategy: .jwt(claims.environment)
+      )
+    )
+
     // Configure the SDK only if we have signed in successfully.
     self.shared.setConfiguration(
       strategy: .jwt(claims.environment),
@@ -481,11 +494,21 @@ public enum AuthenticateRequest {
       status.insert(.signedIn)
     case .jwt?:
       status.insert(.useSignInToken)
-      if let params, let snapshot = try? client.jwtAuth.readSessionSnapshot(), snapshot.matches(params) {
-        if snapshot.pendingReauthentication {
-          status.insert(.pendingReauthentication)
-        } else {
+      if let params {
+        do {
+          if let snapshot = try client.jwtAuth.readSessionSnapshot(), snapshot.matches(params) {
+            // A user pending reauthentication is still signed in.
+            status.insert(.signedIn)
+            if snapshot.pendingReauthentication {
+              status.insert(.pendingReauthentication)
+            }
+          }
+        } catch VitalJWTAuthError.keychainInaccessible {
+          // Keychain is inaccessible (e.g., before first unlock). Startup params are the
+          // install-scoped record of the sign-in, and the session is preserved.
           status.insert(.signedIn)
+        } catch {
+          // Other Keychain errors: the sign-in cannot be confirmed.
         }
       }
     case nil:
@@ -515,7 +538,13 @@ public enum AuthenticateRequest {
     let client = shared
     guard let params = Current.startupParamsStorage.get() else { return nil }
     if case .jwt = params.authStrategy {
-      guard let snapshot = try? client.jwtAuth.readSessionSnapshot(), snapshot.matches(params) else { return nil }
+      do {
+        guard let snapshot = try client.jwtAuth.readSessionSnapshot(), snapshot.matches(params) else { return nil }
+      } catch VitalJWTAuthError.keychainInaccessible {
+        // Keychain is inaccessible; the session is preserved.
+      } catch {
+        return nil
+      }
     }
     return params.userId.uuidString
   }
@@ -588,27 +617,40 @@ public enum AuthenticateRequest {
       )
     }
 
-    // Observe before reading Keychain so unlock cannot be missed between a failed read
-    // and observer registration. Repeated attempts keep only one observer.
-    removeMigrationRetry()
-    NotificationCenter.default.addObserver(
-      self,
-      selector: #selector(protectedDataDidBecomeAvailable),
-      name: UIApplication.protectedDataDidBecomeAvailableNotification,
-      object: nil
-    )
-
-    do {
+    func migrate() throws {
       try migrateSecretsIfNeeded()
       evaluateParams()
-      removeMigrationRetry()
+    }
+
+    do {
+      try migrate()
 
     } catch VitalJWTAuthError.keychainInaccessible, VitalKeychainError.interactionNotAllowed {
+      // Register the unlock retry only after an inaccessible read, so the common signed-out path
+      // does not churn observers. Repeated attempts keep only one observer.
+      removeMigrationRetry()
+      NotificationCenter.default.addObserver(
+        self,
+        selector: #selector(protectedDataDidBecomeAvailable),
+        name: UIApplication.protectedDataDidBecomeAvailableNotification,
+        object: nil
+      )
 
-      VitalLogger.core.info("keychain inaccessible; scheduled retry on protectedDataDidBecomeAvailable", source: "AutoConfig")
+      // Protected data may have become available between the failed read and the registration.
+      // Retry once, so that unlock cannot be missed.
+      do {
+        try migrate()
+        removeMigrationRetry()
+
+      } catch VitalJWTAuthError.keychainInaccessible, VitalKeychainError.interactionNotAllowed {
+        VitalLogger.core.info("keychain inaccessible; scheduled retry on protectedDataDidBecomeAvailable", source: "AutoConfig")
+
+      } catch let error {
+        removeMigrationRetry()
+        VitalLogger.core.error("unexpected: \(error)", source: "AutoConfig")
+      }
 
     } catch let error {
-      removeMigrationRetry()
       VitalLogger.core.error("unexpected: \(error)", source: "AutoConfig")
     }
   }
@@ -632,10 +674,17 @@ public enum AuthenticateRequest {
       .sink { [weak client] reason in
         guard let client else { return }
         client.statusDidChange.send(())
-        VitalLogger.core.info("updated: \(computeStatus(client))", source: "CoreStatus")
         if reason == .userNoLongerValid {
           client.scheduleJWTSessionReconciliation()
         }
+      }
+      .store(in: &client.cancellables)
+
+    // Log every Core SDK status change, including configuration, identify and sign-out.
+    client.statusDidChange
+      .sink { [weak client] _ in
+        guard let client else { return }
+        VitalLogger.core.info("updated: \(computeStatus(client))", source: "CoreStatus")
       }
       .store(in: &client.cancellables)
 
@@ -787,7 +836,9 @@ public enum AuthenticateRequest {
       do {
         try await Self.sessionParkingLot.semaphore.acquire()
         defer { Self.sessionParkingLot.semaphore.release() }
-        try await signOutSession()
+        // The user asked to sign out: a Keychain record that cannot be deleted right now must not
+        // keep them signed in. It is left disowned, and discarded by migration once readable.
+        try await signOutSession(requireCredentialDeletion: false)
       } catch {
         VitalLogger.core.error("sign-out failed: \(error)", source: "SignOut")
       }
@@ -808,7 +859,10 @@ public enum AuthenticateRequest {
     return nil
   }
 
-  private func signOutSession() async throws {
+  /// - parameter requireCredentialDeletion: When `true`, a failure to delete the JWT credentials
+  ///   aborts the sign-out, preserving the session for a later retry. When `false`, the sign-out
+  ///   proceeds, and the undeleted record is left for migration to discard as an orphan.
+  private func signOutSession(requireCredentialDeletion: Bool = true) async throws {
     VitalLogger.core.info("begin", source: "SignOut")
     defer {
       VitalLogger.core.info("end", source: "SignOut")
@@ -816,11 +870,17 @@ public enum AuthenticateRequest {
 
     // Invalidate credentials before awaiting child cleanup, so status cannot report a usable
     // JWT session and in-flight refresh responses cannot restore its credentials.
-    if case .apiKey? = Current.startupParamsStorage.get()?.authStrategy {
+    do {
+      try await self.jwtAuth.signOut(abandonOnFailure: !requireCredentialDeletion)
+    } catch {
       // API-key sessions have no dependency on Keychain availability.
-      try? await self.jwtAuth.signOut()
-    } else {
-      try await self.jwtAuth.signOut()
+      if case .apiKey? = Current.startupParamsStorage.get()?.authStrategy {
+        // Proceed.
+      } else if !requireCredentialDeletion {
+        VitalLogger.core.error("credentials not deleted; proceeding: \(error)", source: "SignOut")
+      } else {
+        throw error
+      }
     }
 
     // Keep startup metadata until cleanup finishes so an interrupted reset can resume on launch.
@@ -844,7 +904,10 @@ public enum AuthenticateRequest {
       throw VitalClient.Error.notConfigured
     }
     if case .jwt = params.authStrategy {
-      guard let snapshot = try await jwtAuth.sessionSnapshot(), snapshot.matches(params) else {
+      guard let snapshot = try await jwtAuth.sessionSnapshot() else {
+        throw await jwtAuth.missingRecordError()
+      }
+      guard snapshot.matches(params) else {
         throw VitalJWTAuthError.notSignedIn
       }
     }
@@ -894,8 +957,9 @@ public extension VitalClient {
     /// configuration has been restored.
     public static let configured = Status(rawValue: 1)
 
-    /// The SDK has an active sign-in. JWT credentials must be readable and must not require
-    /// reauthentication. Temporary Keychain inaccessibility omits this flag without signing out.
+    /// The SDK has an active sign-in. For JWT sign-ins, the credentials must belong to the signed-in user.
+    /// A user pending reauthentication is still signed in, with `pendingReauthentication` also set.
+    /// Temporary Keychain inaccessibility (e.g., before first unlock) keeps this flag.
     public static let signedIn = Status(rawValue: 1 << 1)
 
     /// The active sign-in was done through an explicitly set target User ID, paired with a Vital API Key.

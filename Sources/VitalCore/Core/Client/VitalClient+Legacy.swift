@@ -33,7 +33,7 @@ extension VitalClient {
 
   static func migrateSecretsIfNeeded() throws {
     // Migration requires readable credentials. A locked Keychain defers migration until unlock.
-    if let jwtSession = try sharedNoAutoConfig.jwtAuth.readSessionSnapshot() {
+    if let jwtSession = try sharedNoAutoConfig.jwtAuth.resolveRecordForMigration() {
       // Signed in as JWT User.
       try Current.startupParamsStorage.set(
         SDKStartupParams(
@@ -41,9 +41,15 @@ extension VitalClient {
           authStrategy: .jwt(jwtSession.environment)
         )
       )
+      // Startup params are now the install-scoped state. The legacy gist is no longer needed.
+      try? Current.legacyJWTGistStorage.set(nil)
 
       VitalLogger.core.info("migrated from JWT Keychain record", source: "StartupParamsMigration")
       return
+    }
+
+    if Current.legacyJWTGistStorage.get() != nil {
+      try? Current.legacyJWTGistStorage.set(nil)
     }
 
     // Check for VitalClientRestorationState
@@ -66,4 +72,35 @@ extension VitalClient {
       secureStorage.clean(key: legacyRestorationStateKey)
     }
   }
+}
+
+/// The non-secret JWT gist written by SDK versions before startup params existed.
+///
+/// Like startup params, it lives in Gist Storage, which app uninstallation clears while the Keychain
+/// item survives. Migration reads it only to tell an upgrade apart from a reinstall, then deletes it.
+internal struct LegacyJWTAuthRecordGist: Codable {
+  let environment: Environment
+  let userId: String
+  let teamId: String
+
+  func matches(_ snapshot: VitalJWTAuthSessionSnapshot) -> Bool {
+    environment == snapshot.environment && userId == snapshot.userId && teamId == snapshot.teamId
+  }
+}
+
+internal struct LegacyJWTGistStorage {
+  init() {}
+
+  var get: () -> LegacyJWTAuthRecordGist? = {
+    VitalGistStorage.shared.get(LegacyJWTAuthRecordGistKey.self)
+  }
+
+  var set: (_ newValue: LegacyJWTAuthRecordGist?) throws -> Void = { newValue in
+    try VitalGistStorage.shared.set(newValue, for: LegacyJWTAuthRecordGistKey.self)
+  }
+}
+
+enum LegacyJWTAuthRecordGistKey: GistKey {
+  typealias T = LegacyJWTAuthRecordGist
+  static var identifier: String { "vital_jwt_auth_gist" }
 }

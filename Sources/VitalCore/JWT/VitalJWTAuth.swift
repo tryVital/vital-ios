@@ -44,6 +44,22 @@ internal actor VitalJWTAuth {
   private let parkingLot = ParkingLot()
   private var revision = UUID()
 
+  /// Whether the current Keychain record was written by this process. Such a record is never an
+  /// orphan from a previous installation, even before startup params have been written for it.
+  private nonisolated let authoredRecord = ProtectedFlag()
+
+  /// Serializes record writes with the adopt-or-discard decision of legacy migration, so a record
+  /// cannot be authored between migration deciding it is an orphan and deleting it.
+  private nonisolated let writeLock = NSLock()
+
+  /// In-memory copy of the Keychain record after the first successful read. The Keychain item has
+  /// no access group, so only this process can write it, and every write goes through this type.
+  private nonisolated let cache = RecordCache()
+
+  /// Whether this process has deleted the record on purpose. A missing record is then expected
+  /// (e.g., in-flight work during sign-out), and must not be reported as an invalidated session.
+  private var deletedRecord = false
+
   // Moments where it would materially affect `VitalClient.Type.status`.
   internal nonisolated let statusDidChange = PassthroughSubject<VitalJWTAuthChangeReason, Never>()
 
@@ -54,8 +70,15 @@ internal actor VitalJWTAuth {
   }
 
   func signIn(with signInToken: VitalSignInToken) async throws {
-    let record = try getRecord()
+    var record = try getRecord()
     let claims = try signInToken.unverifiedClaims()
+
+    if record != nil, !authoredRecord.value, Current.startupParamsStorage.get() == nil {
+      // An orphan (e.g., left by a sign-out that could not delete it) must not be adopted as a
+      // sign-in without a token exchange. The exchange overwrites it.
+      VitalLogger.core.info("ignoring orphaned record; will exchange", source: "VitalJWTAuth")
+      record = nil
+    }
 
     if let recordSnapshot = record?.snapshot {
       if isSameUser(claims, recordSnapshot) {
@@ -128,8 +151,17 @@ internal actor VitalJWTAuth {
     }
   }
 
-  func signOut() async throws {
-    try setRecord(nil, reason: .signingOut)
+  /// - parameter abandonOnFailure: When `true`, a record that fails to delete is abandoned: this
+  ///   process no longer uses it, and migration discards it as an orphan once it is readable.
+  func signOut(abandonOnFailure: Bool = false) async throws {
+    do {
+      try setRecord(nil, reason: .signingOut)
+    } catch let error {
+      if abandonOnFailure {
+        deletedRecord = true
+      }
+      throw error
+    }
   }
 
   /// If the action encounters 401 Unauthorized, throw `VitalJWTAuthNeedsRefresh` to initiate
@@ -141,7 +173,7 @@ internal actor VitalJWTAuth {
     try await parkingLot.parkIfNeeded()
 
     guard let record = try getRecord() else {
-      throw VitalJWTAuthError.notSignedIn
+      throw missingRecordError()
     }
 
     guard !record.pendingReauthentication else {
@@ -179,7 +211,7 @@ internal actor VitalJWTAuth {
       defer { _ = parkingLot.tryTo(.disable) }
 
       guard let record = try getRecord() else {
-        throw VitalJWTAuthError.notSignedIn
+        throw missingRecordError()
       }
 
       if record.pendingReauthentication {
@@ -251,22 +283,68 @@ internal actor VitalJWTAuth {
     }
   }
 
+  /// The error for work that finds no record. If this process deleted it on purpose, the SDK is
+  /// being reset by sign-out, and in-flight work fails expectedly with `notConfigured`.
+  func missingRecordError() -> any Error {
+    deletedRecord ? VitalClient.Error.notConfigured : VitalJWTAuthError.notSignedIn
+  }
+
+  /// Legacy migration: returns the session of the Keychain record if it may be adopted as a sign-in,
+  /// or discards it as an orphan and returns `nil`.
+  ///
+  /// Keychain items survive app uninstallation, but gist files do not. A record may only be adopted
+  /// if it was written by this process (e.g., a sign-in whose startup params are not yet written),
+  /// or if the legacy gist from the same installation vouches for it. Otherwise, it is a leftover
+  /// from a previous installation, or from a sign-out that could not delete it.
+  ///
+  /// The decision and the deletion are atomic with respect to record writes.
+  nonisolated func resolveRecordForMigration() throws -> VitalJWTAuthSessionSnapshot? {
+    try writeLock.withLock {
+      guard let snapshot = try readSessionSnapshot() else { return nil }
+
+      if authoredRecord.value || Current.legacyJWTGistStorage.get()?.matches(snapshot) == true {
+        return snapshot
+      }
+
+      VitalLogger.core.error("JWT Keychain record has no matching legacy gist; app reinstalled? Keychain record cleared", source: "VitalJWTAuth")
+      do {
+        try Current.secureStorage.remove(key: Self.keychainKey)
+        cache.store(nil)
+        return nil
+      } catch VitalKeychainError.interactionNotAllowed {
+        cache.invalidate()
+        throw VitalJWTAuthError.keychainInaccessible
+      } catch let error {
+        cache.invalidate()
+        throw error
+      }
+    }
+  }
+
   func sessionSnapshot(notifyInvalidation: Bool = true) throws -> VitalJWTAuthSessionSnapshot? {
     try getRecord(notifyInvalidation: notifyInvalidation)?.snapshot
   }
 
+  /// Inaccessible or undecodable reads are not cached, so they are retried on the next read.
   private nonisolated func readRecord() throws -> VitalJWTAuthRecord? {
-    do {
-      return try Current.secureStorage.get(key: Self.keychainKey)
-    } catch VitalKeychainError.interactionNotAllowed {
-      throw VitalJWTAuthError.keychainInaccessible
+    try cache.read {
+      do {
+        return try Current.secureStorage.get(key: Self.keychainKey)
+      } catch VitalKeychainError.interactionNotAllowed {
+        throw VitalJWTAuthError.keychainInaccessible
+      }
     }
   }
 
   private func getRecord(notifyInvalidation: Bool = true) throws -> VitalJWTAuthRecord? {
+    // Deleted or abandoned by this process. Only a new sign-in writes a usable record again.
+    if deletedRecord {
+      return nil
+    }
+
     do {
       let record = try readRecord()
-      if notifyInvalidation, record == nil, case .jwt? = Current.startupParamsStorage.get()?.authStrategy {
+      if notifyInvalidation, record == nil, !deletedRecord, case .jwt? = Current.startupParamsStorage.get()?.authStrategy {
         statusDidChange.send(.userNoLongerValid)
       }
       return record
@@ -282,14 +360,41 @@ internal actor VitalJWTAuth {
   private func setRecord(_ record: VitalJWTAuthRecord?, reason: VitalJWTAuthChangeReason) throws {
     // No in-flight request may restore an earlier record after an attempted transition.
     revision = UUID()
-    do {
-      if let record = record {
-        try Current.secureStorage.set(value: record, key: Self.keychainKey)
-      } else {
-        try Current.secureStorage.remove(key: Self.keychainKey)
+
+    try writeLock.withLock {
+      // The legacy gist from SDK versions before startup params vouches for the record during
+      // migration. Any write supersedes it; a stale one could revive an undeleted, signed-out record.
+      if Current.legacyJWTGistStorage.get() != nil {
+        try? Current.legacyJWTGistStorage.set(nil)
       }
-    } catch VitalKeychainError.interactionNotAllowed {
-      throw VitalJWTAuthError.keychainInaccessible
+
+      let wasAuthored = authoredRecord.value
+      do {
+        if let record = record {
+          // Own first: migration must never see this record as an orphan.
+          authoredRecord.value = true
+          try Current.secureStorage.set(value: record, key: Self.keychainKey)
+          cache.store(record)
+          deletedRecord = false
+        } else {
+          // Disown first: a record that fails to delete must be treated as an orphan.
+          authoredRecord.value = false
+          try Current.secureStorage.remove(key: Self.keychainKey)
+          cache.store(nil)
+          deletedRecord = true
+        }
+      } catch let error {
+        if record != nil {
+          // The previous record, if any, is unchanged.
+          authoredRecord.value = wasAuthored
+        }
+        // The Keychain state is unknown after a failed write; read it again next time.
+        cache.invalidate()
+        if case VitalKeychainError.interactionNotAllowed = error {
+          throw VitalJWTAuthError.keychainInaccessible
+        }
+        throw error
+      }
     }
 
     statusDidChange.send(reason)
@@ -599,5 +704,63 @@ private func xWwwformUrlEncoded(from pairs: [String: String]) -> Data {
 private extension Environment {
   var tokenEndpoint: URL {
     URL(string: "\(self.apiAuthBaseUrl)/v1/token")!
+  }
+}
+
+private final class ProtectedFlag: @unchecked Sendable {
+  private let lock = NSLock()
+  private var _value = false
+
+  var value: Bool {
+    get { lock.withLock { _value } }
+    set { lock.withLock { _value = newValue } }
+  }
+}
+
+private final class RecordCache: @unchecked Sendable {
+  private enum State {
+    case unknown
+    case loaded(VitalJWTAuthRecord?)
+  }
+
+  private let lock = NSLock()
+  private var state = State.unknown
+  /// Incremented by every write, so a read that races with a write cannot cache the stale value.
+  private var generation = 0
+
+  func read(_ load: () throws -> VitalJWTAuthRecord?) throws -> VitalJWTAuthRecord? {
+    let (cached, readGeneration): (VitalJWTAuthRecord??, Int) = lock.withLock {
+      if case let .loaded(record) = state {
+        return (.some(record), generation)
+      }
+      return (nil, generation)
+    }
+
+    if let cached {
+      return cached
+    }
+
+    let record = try load()
+
+    lock.withLock {
+      if generation == readGeneration {
+        state = .loaded(record)
+      }
+    }
+    return record
+  }
+
+  func store(_ record: VitalJWTAuthRecord?) {
+    lock.withLock {
+      generation += 1
+      state = .loaded(record)
+    }
+  }
+
+  func invalidate() {
+    lock.withLock {
+      generation += 1
+      state = .unknown
+    }
   }
 }
