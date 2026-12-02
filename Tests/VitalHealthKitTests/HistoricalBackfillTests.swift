@@ -52,7 +52,7 @@ final class HistoricalBackfillTests: XCTestCase {
     let storage = VitalHealthKitStorage(storage: backing)
     let resource = VitalHealthKitStore.remapResource(.vitals(.heartRate))
     var window = try XCTUnwrap(HistoricalBackfill.make(state: state(), resource: resource.wrapped, permissions: []))
-    let key = HKQuantityType(.heartRate).identifier
+    let key = HKQuantityType.quantityType(forIdentifier: .heartRate)!.identifier
     try storage.setHistoricalBackfill(window, for: resource)
     storage.historicalStorage(for: resource, backfill: window).store(entity: StoredAnchor(key: key, anchor: nil, date: window.windowStart, vitalAnchors: [VitalAnchor(id: UUID().uuidString)]))
     XCTAssertNil(storage.read(key: key))

@@ -70,7 +70,7 @@ func completeSleepContext(
       let rightEdge = end < bounds.upperBound
         ? NSPredicate(format: "%K <= %@", HKPredicateKeyPathStartDate, end as NSDate)
         : HKQuery.predicateForSamples(withStart: nil, end: end, options: [])
-      let samples = try await querySample(healthKitStore: healthKitStore, type: HKCategoryType(.sleepAnalysis),
+      let samples = try await querySample(healthKitStore: healthKitStore, type: HKCategoryType.categoryType(forIdentifier: .sleepAnalysis)!,
         sampleClass: HKCategorySample.self, unit: (), startDate: nil, endDate: nil,
         extraPredicates: (predicate.map { [$0] } ?? []) + [leftEdge, rightEdge], options: [],
         transform: { sample, _ in groupKey(sample) == key ? sample : nil })
