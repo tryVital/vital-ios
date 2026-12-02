@@ -4,6 +4,15 @@ import HealthKit
 @_spi(VitalSDKInternals) @testable import VitalCore
 
 final class HistoricalBackfillTests: XCTestCase {
+  @MainActor
+  func waitUntil(timeout: TimeInterval = 5, _ condition: @escaping () -> Bool) async {
+    let deadline = Date().addingTimeInterval(timeout)
+    while !condition() && Date() < deadline {
+      try? await Task.sleep(nanoseconds: 10_000_000)
+    }
+    XCTAssertTrue(condition())
+  }
+
   func state(days: Int = 90, modern: Bool = true, expiresAt: Date = .distantFuture, ingestionStart: Date = .distantPast, ingestionEnd: Date? = nil) -> LocalSyncState {
     let end = ISO8601DateFormatter().date(from: "2026-11-27T12:00:00Z")!
     var state = LocalSyncState(status: .active, historicalStageAnchor: end, defaultDaysToBackfill: days,
@@ -368,5 +377,157 @@ final class HistoricalBackfillTests: XCTestCase {
       XCTAssertEqual(streamAttempts, emptyDomain ? 0 : 1)
       XCTAssertEqual(dailyWorkouts, 0)
     }
+  }
+  @MainActor
+  func testForegroundHistoryOutlivesItsTriggerAndCoalescesRepeatedTriggers() async throws {
+    let previous = AppStateTracker.shared.state.status
+    AppStateTracker.shared.transition(to: .foreground)
+    defer { AppStateTracker.shared.transition(to: previous) }
+    let storage = VitalHealthKitStorage(storage: .debug)
+    try storage.setLocalSyncState(state())
+    let resource = VitalHealthKitStore.remapResource(.body)
+    let blocked = ProtectedBox<CancellationAwareContinuation<Void>>()
+    var reads = 0
+    var store = VitalHealthKitStore.debug
+    store.authorizationState = { _ in ([.body: true], [:], []) }
+    store.readResource = { _, _, _, _ in
+      reads += 1
+      if reads == 1 {
+        try await withCancellationAwareContinuation { blocked.set(value: $0) }
+      }
+      return (nil, [])
+    }
+    var backend = VitalClientProtocol.debug
+    var recent = 0
+    backend.post = { _, _, _, _, _, chunk in if chunk?.isLastBatch == true { recent += 1 } }
+    backend.sdkStartHistoricalStage = { _ in }
+    let client = VitalHealthKitClient(configuration: .init(value: .init()), store: store, storage: storage, vitalClient: backend)
+    await client.sync(resource, [.healthKit])
+    await waitUntil { blocked.value != nil }
+    XCTAssertFalse(storage.historicalStageDone(for: resource))
+    await client.sync(resource, [.healthKit])
+    XCTAssertEqual(reads, 1)
+    blocked.value?.resume(returning: ())
+    await waitUntil { storage.historicalStageDone(for: resource) }
+    XCTAssertEqual(recent, 1)
+    try await Task.sleep(nanoseconds: 50_000_000)
+    let afterCompletion = reads
+    client.updateForegroundHistoricalSync()
+    try await Task.sleep(nanoseconds: 50_000_000)
+    XCTAssertEqual(reads, afterCompletion)
+  }
+
+  @MainActor
+  func testForegroundHistoryPausesAfterBackgroundBudgetAndResumesWithoutNewData() async throws {
+    let previous = AppStateTracker.shared.state.status
+    AppStateTracker.shared.transition(to: .foreground)
+    defer { AppStateTracker.shared.transition(to: previous) }
+    let storage = VitalHealthKitStorage(storage: .debug)
+    let local = state()
+    try storage.setLocalSyncState(local)
+    let resource = VitalHealthKitStore.remapResource(.body)
+    let blocked = ProtectedBox(value: false)
+    let cancelled = ProtectedBox(value: false)
+    var delayOlderWindow = true
+    var store = VitalHealthKitStore.debug
+    store.authorizationState = { _ in ([.body: true], [:], []) }
+    store.readResource = { _, instruction, _, _ in
+      if instruction.stage == .historical && instruction.query.upperBound < local.historicalEndDate && delayOlderWindow {
+        delayOlderWindow = false
+        blocked.set(value: true)
+        do { try await Task.sleep(nanoseconds: 60 * NSEC_PER_SEC) }
+        catch { cancelled.set(value: true); throw error }
+      }
+      return (nil, [])
+    }
+    var backend = VitalClientProtocol.debug
+    var recent = 0
+    var final = 0
+    backend.post = { _, _, _, _, isFinal, chunk in
+      if isFinal { final += 1 }
+      if chunk?.isLastBatch == true { recent += 1 }
+    }
+    backend.sdkStartHistoricalStage = { _ in }
+    let client = VitalHealthKitClient(configuration: .init(value: .init()), store: store, storage: storage, vitalClient: backend)
+    await client.sync(resource, [.healthKit])
+    await waitUntil { blocked.value == true }
+    let checkpoint = try XCTUnwrap(storage.historicalBackfill(for: resource))
+    AppStateTracker.shared.transition(to: .background)
+    client.updateForegroundHistoricalSync()
+    await waitUntil(timeout: 25) { cancelled.value == true }
+    XCTAssertFalse(storage.historicalStageDone(for: resource))
+    XCTAssertEqual(try storage.historicalBackfill(for: resource)?.windowEnd, checkpoint.windowEnd)
+    XCTAssertEqual(recent, 1)
+    AppStateTracker.shared.transition(to: .foreground)
+    client.updateForegroundHistoricalSync()
+    await waitUntil { storage.historicalStageDone(for: resource) }
+    XCTAssertEqual(recent, 1)
+    XCTAssertEqual(final, 1)
+    XCTAssertEqual(try storage.historicalBackfill(for: resource)?.logStart, checkpoint.logStart)
+  }
+
+  @MainActor
+  func testLegacyHistoryKeepsItsExistingForegroundExecution() async throws {
+    let previous = AppStateTracker.shared.state.status
+    AppStateTracker.shared.transition(to: .foreground)
+    defer { AppStateTracker.shared.transition(to: previous) }
+    let storage = VitalHealthKitStorage(storage: .debug)
+    let local = state(modern: false)
+    try storage.setLocalSyncState(local)
+    let resource = VitalHealthKitStore.remapResource(.body)
+    var reads = 0
+    var store = VitalHealthKitStore.debug
+    store.authorizationState = { _ in ([.body: true], [:], []) }
+    store.readResource = { _, instruction, _, _ in
+      reads += 1
+      XCTAssertEqual(instruction.query.lowerBound, local.historicalStartDate(for: .body))
+      return (.summary(.body(BodyPatch(timeZones: [:]))), [])
+    }
+    var backend = VitalClientProtocol.debug
+    backend.sdkStartHistoricalStage = { XCTAssertFalse($0.supportsHistoricalProgress) }
+    backend.post = { _, _, _, _, final, chunk in XCTAssertTrue(final); XCTAssertNil(chunk) }
+    let client = VitalHealthKitClient(configuration: .init(value: .init()), store: store, storage: storage, vitalClient: backend)
+    client.updateForegroundHistoricalSync()
+    await client.sync(resource, [.healthKit])
+    XCTAssertTrue(storage.historicalStageDone(for: resource))
+    XCTAssertEqual(reads, 1)
+  }
+  @MainActor
+  func testResetClosesPendingForegroundWorkBeforeAcceptingAnotherRun() async throws {
+    let previous = AppStateTracker.shared.state.status
+    AppStateTracker.shared.transition(to: .foreground)
+    defer { AppStateTracker.shared.transition(to: previous) }
+    let storage = VitalHealthKitStorage(storage: .debug)
+    try storage.setLocalSyncState(state())
+    let resource = VitalHealthKitStore.remapResource(.body)
+    let disabling = ProtectedBox(value: false)
+    let unblockReset = ProtectedBox<CancellationAwareContinuation<Void>>()
+    var reads = 0
+    var store = VitalHealthKitStore.debug
+    store.authorizationState = { _ in ([.body: true], [:], []) }
+    store.readResource = { _, _, _, _ in reads += 1; return (nil, []) }
+    store.disableBackgroundDelivery = {
+      disabling.set(value: true)
+      try? await withCancellationAwareContinuation { unblockReset.set(value: $0) }
+    }
+    var backend = VitalClientProtocol.debug
+    backend.sdkStartHistoricalStage = { _ in }
+    let client = VitalHealthKitClient(configuration: .init(value: .init()), store: store, storage: storage, vitalClient: backend)
+    XCTAssertTrue(client.resumeForegroundHistoricalSync([.healthKit]))
+    AppStateTracker.shared.transition(to: .terminating)
+    client.updateForegroundHistoricalSync()
+    let reset = Task { await client.resetAutoSync() }
+    await waitUntil { disabling.value == true && unblockReset.value != nil }
+    AppStateTracker.shared.transition(to: .foreground)
+    let before = reads
+    client.updateForegroundHistoricalSync()
+    try await Task.sleep(nanoseconds: 50_000_000)
+    XCTAssertEqual(reads, before)
+    unblockReset.value?.resume(returning: ())
+    await reset.value
+    XCTAssertNil(storage.getLocalSyncState())
+    try storage.setLocalSyncState(state())
+    client.updateForegroundHistoricalSync()
+    await waitUntil { storage.historicalStageDone(for: resource) }
   }
 }

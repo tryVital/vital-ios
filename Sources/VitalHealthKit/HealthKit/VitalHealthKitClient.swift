@@ -98,6 +98,8 @@ public enum PermissionOutcome: Equatable, Sendable {
   let configuration: ProtectedBox<Configuration>
 
   let historicalSerializer = ParkingLot()
+  @MainActor private var foregroundHistoricalTask: TaskHandle?
+  @MainActor private var historicalBackgroundDeadline: Task<Void, Never>?
   let syncSerializerLock = NSLock()
   var syncSerializer: [RemappedVitalResource: ParkingLot] = [:]
 
@@ -146,6 +148,8 @@ public enum PermissionOutcome: Equatable, Sendable {
     client.registerProcessingTaskHandlers()
 
     AppStateTracker.shared.register { state in
+      Task { @MainActor in client.updateForegroundHistoricalSync() }
+
       switch state.status {
       case .background, .launching:
         break
@@ -839,7 +843,7 @@ extension VitalHealthKitClient {
     }
   }
 
-  private func resetAutoSync() async {
+  func resetAutoSync() async {
     VitalLogger.healthKit.info("begin", source: "Reset")
 
     await scope.cancel()
@@ -848,14 +852,17 @@ extension VitalHealthKitClient {
 
     await store.disableBackgroundDelivery()
 
-    // Install a new clean scope.
-    scope = SupervisorScope()
-
-    backgroundDeliveryTask = nil
-    backgroundDeliveryEnabled.set(value: false)
-
-    SyncProgressStore.shared.clear()
-    storage.clean()
+    // Keep the cancelled scope installed until foreground-visible state is cleared.
+    await MainActor.run {
+      historicalBackgroundDeadline?.cancel()
+      historicalBackgroundDeadline = nil
+      foregroundHistoricalTask = nil
+      backgroundDeliveryTask = nil
+      backgroundDeliveryEnabled.set(value: false)
+      SyncProgressStore.shared.clear()
+      storage.clean()
+      scope = SupervisorScope()
+    }
 
     VitalLogger.healthKit.info("done", source: "Reset")
   }
@@ -1115,6 +1122,82 @@ extension VitalHealthKitClient {
     return true
   }
 
+  @MainActor
+  func updateForegroundHistoricalSync() {
+    switch AppStateTracker.shared.state.status {
+    case .foreground:
+      historicalBackgroundDeadline?.cancel()
+      historicalBackgroundDeadline = nil
+      _ = resumeForegroundHistoricalSync([.foreground])
+
+    case .background:
+      guard foregroundHistoricalTask != nil, historicalBackgroundDeadline == nil else { return }
+      historicalBackgroundDeadline = Task { @MainActor in
+        do { try await Task.sleep(nanoseconds: UInt64(backgroundSyncBudget * Double(NSEC_PER_SEC))) }
+        catch { return }
+        guard !Task.isCancelled, AppStateTracker.shared.state.status == .background else { return }
+        VitalLogger.healthKit.info("cancelled at background deadline", source: "ForegroundHistory")
+        foregroundHistoricalTask?.cancel()
+      }
+
+    case .terminating:
+      foregroundHistoricalTask?.cancel()
+
+    case .launching:
+      break
+    }
+  }
+
+  /// The client owns foreground history independently of short-lived HealthKit deliveries.
+  @MainActor
+  @discardableResult
+  func resumeForegroundHistoricalSync(_ tags: Set<SyncContextTag>) -> Bool {
+    guard AppStateTracker.shared.state.status == .foreground,
+          configuration.value?.mode.isAutomatic == true,
+          !pauseSynchronization,
+          let state = storage.getLocalSyncState(), state.sampleQueryHistory
+    else { return false }
+    guard foregroundHistoricalTask == nil else { return true }
+
+    var task: TaskHandle?
+    task = scope.task { @MainActor in
+      var wasCancelled = false
+      defer { self.finishForegroundHistoricalSync(task, cancelled: Task.isCancelled || wasCancelled, tags: tags) }
+      do {
+        let authorization = try await authorizationState(store: self.store)
+        guard authorization.activeResources.contains(where: {
+          $0.wrapped != .profile && ($0.wrapped != .workoutStream || state.params.workoutStream)
+            && !self.storage.historicalStageDone(for: $0)
+        }) else { return }
+        await self.withUIKitBackgroundTask("vital-foreground-history") { @MainActor in
+          defer { wasCancelled = Task.isCancelled }
+          do { _ = try await self.syncHistoricalWindows(tags) }
+          catch is CancellationError {
+            VitalLogger.healthKit.info("cancelled", source: "ForegroundHistory")
+          } catch {
+            VitalLogger.healthKit.error("\(error)", source: "ForegroundHistory")
+          }
+        }
+      } catch {
+        VitalLogger.healthKit.error("\(error)", source: "ForegroundHistory")
+      }
+    } onCancel: {
+      Task { @MainActor in self.finishForegroundHistoricalSync(task, cancelled: true, tags: tags) }
+    }
+    foregroundHistoricalTask = task
+    return task != nil
+  }
+
+  @MainActor
+  private func finishForegroundHistoricalSync(_ task: TaskHandle?, cancelled: Bool, tags: Set<SyncContextTag>) {
+    guard let task, foregroundHistoricalTask === task else { return }
+    historicalBackgroundDeadline?.cancel()
+    historicalBackgroundDeadline = nil
+    foregroundHistoricalTask = nil
+    // A foreground transition can arrive before a cancelled worker finishes unwinding.
+    if cancelled { resumeForegroundHistoricalSync(tags) }
+  }
+
   /// One scheduler owns all historical windows so older reads cannot overtake
   /// another resource's recent window or its dependent workout streams.
   @discardableResult
@@ -1212,6 +1295,7 @@ extension VitalHealthKitClient {
           syncID = SyncProgress.SyncID(resource: resource, tags: tags.union([.historicalStage]), start: backfill.logStart)
         }
         if try await getLocalSyncState(syncID: nil).sampleQueryHistory {
+          if await resumeForegroundHistoricalSync(tags) { return }
           _ = try await syncHistoricalWindows(tags)
           return
         }
