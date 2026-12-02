@@ -4,6 +4,27 @@ import HealthKit
 @_spi(VitalSDKInternals) @testable import VitalCore
 
 final class HistoricalBackfillTests: XCTestCase {
+  // Foreground tests observe storage while the independent worker writes checkpoints.
+  func concurrentStorage() -> VitalHealthKitStorage {
+    let backing = VitalBackStorage.debug
+    let lock = NSLock()
+    return VitalHealthKitStorage(storage: .init(
+      isConnectedSourceStored: { id, provider in lock.withLock { backing.isConnectedSourceStored(id, provider) } },
+      storeConnectedSource: { id, provider in lock.withLock { backing.storeConnectedSource(id, provider) } },
+      flagResource: { resource in lock.withLock { backing.flagResource(resource) } },
+      isResourceFlagged: { resource in lock.withLock { backing.isResourceFlagged(resource) } },
+      store: { data, key in lock.withLock { backing.store(data, key) } },
+      read: { key in lock.withLock { backing.read(key) } },
+      storeDouble: { value, key in lock.withLock { backing.storeDouble(value, key) } },
+      readDouble: { key in lock.withLock { backing.readDouble(key) } },
+      storeDate: { value, key in lock.withLock { backing.storeDate(value, key) } },
+      readDate: { key in lock.withLock { backing.readDate(key) } },
+      remove: { key in lock.withLock { backing.remove(key) } },
+      clean: { lock.withLock { backing.clean() } },
+      dump: { lock.withLock { backing.dump() } }
+    ))
+  }
+
   @MainActor
   func waitUntil(timeout: TimeInterval = 5, _ condition: @escaping () -> Bool) async {
     let deadline = Date().addingTimeInterval(timeout)
@@ -383,7 +404,7 @@ final class HistoricalBackfillTests: XCTestCase {
     let previous = AppStateTracker.shared.state.status
     AppStateTracker.shared.transition(to: .foreground)
     defer { AppStateTracker.shared.transition(to: previous) }
-    let storage = VitalHealthKitStorage(storage: .debug)
+    let storage = concurrentStorage()
     try storage.setLocalSyncState(state())
     let resource = VitalHealthKitStore.remapResource(.body)
     let blocked = ProtectedBox<CancellationAwareContinuation<Void>>()
@@ -422,7 +443,7 @@ final class HistoricalBackfillTests: XCTestCase {
     let previous = AppStateTracker.shared.state.status
     AppStateTracker.shared.transition(to: .foreground)
     defer { AppStateTracker.shared.transition(to: previous) }
-    let storage = VitalHealthKitStorage(storage: .debug)
+    let storage = concurrentStorage()
     let local = state()
     try storage.setLocalSyncState(local)
     let resource = VitalHealthKitStore.remapResource(.body)
@@ -471,7 +492,7 @@ final class HistoricalBackfillTests: XCTestCase {
     let previous = AppStateTracker.shared.state.status
     AppStateTracker.shared.transition(to: .foreground)
     defer { AppStateTracker.shared.transition(to: previous) }
-    let storage = VitalHealthKitStorage(storage: .debug)
+    let storage = concurrentStorage()
     let local = state(modern: false)
     try storage.setLocalSyncState(local)
     let resource = VitalHealthKitStore.remapResource(.body)
@@ -497,7 +518,7 @@ final class HistoricalBackfillTests: XCTestCase {
     let previous = AppStateTracker.shared.state.status
     AppStateTracker.shared.transition(to: .foreground)
     defer { AppStateTracker.shared.transition(to: previous) }
-    let storage = VitalHealthKitStorage(storage: .debug)
+    let storage = concurrentStorage()
     try storage.setLocalSyncState(state())
     let resource = VitalHealthKitStore.remapResource(.body)
     let disabling = ProtectedBox(value: false)
