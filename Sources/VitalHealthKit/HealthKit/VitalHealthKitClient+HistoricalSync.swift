@@ -174,6 +174,22 @@ extension VitalHealthKitClient {
           continue
         }
 
+        // Workout streams use the same historical range as workout summaries.
+        let historyResource = resource.wrapped == .workoutStream ? .workout : resource.wrapped
+        let historyStart = state.historicalStartDate(for: historyResource)
+        let historyEnd = state.historicalEndDate
+        guard historyStart < historyEnd else {
+          storage.clearHistoricalBackfill(for: resource)
+          storage.markHistoricalStageDone(for: resource)
+
+          let description = resource.wrapped.logDescription
+          VitalLogger.healthKit.info(
+            "[\(description)] empty historical range, continuing to daily sync",
+            source: "Sync"
+          )
+          continue
+        }
+
         let saved = try storage.historicalBackfill(for: resource)
         let zone: TimeZone
         if let saved, let savedZone = TimeZone(identifier: saved.timeZone) {
@@ -182,28 +198,13 @@ extension VitalHealthKitClient {
           zone = .current
         }
 
-        // Workout streams use the same historical range as workout summaries.
-        let historyResource = resource.wrapped == .workoutStream ? .workout : resource.wrapped
         guard let candidate = HistoricalBackfill.make(
           state: state,
           resource: historyResource,
           permissions: permissions,
           timeZone: zone
         ) else {
-          storage.clearHistoricalBackfill(for: resource)
           excludeFailedResource(resource)
-
-          let syncID = SyncProgress.SyncID(
-            resource: resource.wrapped,
-            tags: tags.union([.historicalStage]),
-            start: saved?.logStart ?? Date()
-          )
-          let error = VitalHealthKitClientError.invalidInterval(
-            state.historicalStartDate(for: resource.wrapped),
-            state.historicalEndDate,
-            context: "Historical windows"
-          )
-          SyncProgressStore.shared.recordError(syncID, error, context: "Historical windows")
           continue
         }
 

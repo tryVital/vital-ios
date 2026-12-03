@@ -387,66 +387,172 @@ final class HistoricalBackfillTests: XCTestCase {
     XCTAssertTrue(contexts.allSatisfy { $0.1 == permittedStart ..< permittedEnd })
   }
 
-  func testEmptyRevalidatedHistoryClearsPendingStateWithoutUploadAndCanRecover() async throws {
+  func testEmptyRevalidatedHistoryClearsPendingStateAndStartsDailySync() async throws {
     for hasSavedWindow in [false, true] {
+      let startedAt = Date()
       let storage = VitalHealthKitStorage(storage: .debug)
       let resource = VitalHealthKitStore.remapResource(.body)
       if hasSavedWindow {
         let saved = try XCTUnwrap(HistoricalBackfill.make(state: state(), resource: .body, permissions: []))
         try storage.setHistoricalBackfill(saved, for: resource)
-        storage.historicalStorage(for: resource, backfill: saved).store(entity: StoredAnchor(key: "page", anchor: nil, date: saved.windowStart, vitalAnchors: nil))
+        let cursor = StoredAnchor(key: "page", anchor: nil, date: saved.windowStart, vitalAnchors: nil)
+        storage.historicalStorage(for: resource, backfill: saved).store(entity: cursor)
       }
-      try storage.setLocalSyncState(state(ingestionStart: state().historicalEndDate.addingTimeInterval(1)))
+
+      let start = state().historicalEndDate.addingTimeInterval(1)
+      let end = start.addingTimeInterval(3600)
+      try storage.setLocalSyncState(state(ingestionStart: start, ingestionEnd: end))
+
       var store = VitalHealthKitStore.debug
       store.authorizationState = { _ in ([.body: true], [:], []) }
-      var reads = 0
-      store.readResource = { _, _, _, _ in reads += 1; return (nil, []) }
+      var reads: [Stage] = []
+      store.readResource = { _, instruction, _, _ in
+        reads.append(instruction.stage)
+        return (nil, [])
+      }
       var backend = VitalClientProtocol.debug
       var registrations = 0
       var uploads = 0
       backend.sdkStartHistoricalStage = { _ in registrations += 1 }
       backend.post = { _, _, _, _, _, _ in uploads += 1 }
-      let client = VitalHealthKitClient(configuration: .init(value: .init()), store: store, storage: storage, vitalClient: backend)
-      let empty = try await client.syncHistoricalWindows([])
-      XCTAssertFalse(empty)
-      XCTAssertEqual(reads, 0)
+      let client = VitalHealthKitClient(
+        configuration: .init(value: .init()),
+        store: store,
+        storage: storage,
+        vitalClient: backend
+      )
+      let completed = try await client.syncHistoricalWindows([])
+      XCTAssertTrue(completed)
+      XCTAssertEqual(reads, [.daily])
       XCTAssertEqual(registrations, 0)
       XCTAssertEqual(uploads, 0)
       XCTAssertNil(try storage.historicalBackfill(for: resource))
       XCTAssertFalse(storage.dump().keys.contains { $0.hasPrefix("history/") })
-      XCTAssertFalse(storage.historicalStageDone(for: resource))
-      try storage.setLocalSyncState(state())
-      let retried = try await client.syncHistoricalWindows([])
-      XCTAssertTrue(retried)
       XCTAssertTrue(storage.historicalStageDone(for: resource))
+
+      let logs = SyncProgressStore.shared.get().backfillTypes[resource.wrapped.backfillType]?.syncs ?? []
+      let newStatuses = logs.filter { $0.start >= startedAt }.flatMap(\.statuses)
+      XCTAssertFalse(newStatuses.contains { $0.type == .error })
     }
   }
-  func testFailedFinalStreamsDoNotStartWorkoutDailyFollowup() async throws {
+
+  func testIngestionStartMovedPastAnchorMidBackfillUploadsDailyFromNewStart() async throws {
+    let storage = VitalHealthKitStorage(storage: .debug)
+    let resource = VitalHealthKitStore.remapResource(.vitals(.heartRate))
+    let original = state(expiresAt: .distantPast)
+    try storage.setLocalSyncState(original)
+    var pending = try XCTUnwrap(HistoricalBackfill.make(state: original, resource: resource.wrapped, permissions: []))
+    pending.advance()
+    XCTAssertFalse(pending.completed)
+    try storage.setHistoricalBackfill(pending, for: resource)
+
+    let start = original.historicalStageAnchor.addingTimeInterval(3600)
+    let end = start.addingTimeInterval(3600)
+    let sample = LocalQuantitySample(value: 60, date: start, unit: .bpm)
+    let payload = ProcessedResourceData.timeSeries(.heartRate([sample]))
+    var dailyQueries: [Range<Date>] = []
+    var store = VitalHealthKitStore.debug
+    store.authorizationState = { _ in ([.vitals(.heartRate): true], [:], []) }
+    store.readResource = { _, instruction, _, _ in
+      guard instruction.stage == .daily else {
+        XCTFail("Expected a daily read after revalidation")
+        return (nil, [])
+      }
+
+      dailyQueries.append(instruction.query)
+      return (payload, [])
+    }
+
+    var uploads: [ProcessedResourceData] = []
+    var backend = VitalClientProtocol.debug
+    backend.sdkStateSync = { _ in
+      let response: [String: Any] = [
+        "status": "active",
+        "ingestionStart": start.timeIntervalSinceReferenceDate,
+        "requestEndDate": end.timeIntervalSinceReferenceDate,
+      ]
+      let body = try JSONSerialization.data(withJSONObject: response)
+      return try JSONDecoder().decode(UserSDKSyncStateResponse.self, from: body)
+    }
+    backend.sdkStartHistoricalStage = { _ in XCTFail("Expected no historical stage registration") }
+    backend.post = { data, stage, _, _, _, _ in
+      guard case .daily = stage else {
+        XCTFail("Expected a daily upload after revalidation")
+        return
+      }
+
+      uploads.append(data)
+    }
+
+    let client = VitalHealthKitClient(
+      configuration: .init(value: .init()),
+      store: store,
+      storage: storage,
+      vitalClient: backend
+    )
+    let completed = try await client.syncHistoricalWindows([])
+    XCTAssertTrue(completed)
+    XCTAssertEqual(dailyQueries, [start ..< end])
+    XCTAssertEqual(uploads, [payload])
+    XCTAssertNil(try storage.historicalBackfill(for: resource))
+    XCTAssertTrue(storage.historicalStageDone(for: resource))
+  }
+
+  func testWorkoutDailyFollowupWaitsForStreamHistoryToComplete() async throws {
     for emptyDomain in [false, true] {
       let storage = VitalHealthKitStorage(storage: .debug)
-      try storage.setLocalSyncState(state(days: 7, ingestionStart: emptyDomain ? state().historicalEndDate.addingTimeInterval(1) : .distantPast))
-      if emptyDomain { storage.markHistoricalStageDone(for: VitalHealthKitStore.remapResource(.workout)) }
+      let end = state().historicalEndDate.addingTimeInterval(3600)
+      let start = emptyDomain ? state().historicalEndDate.addingTimeInterval(1) : .distantPast
+      try storage.setLocalSyncState(state(days: 7, ingestionStart: start, ingestionEnd: end))
+      let workout = VitalHealthKitStore.remapResource(.workout)
+      let workoutStream = VitalHealthKitStore.remapResource(.workoutStream)
+      if emptyDomain {
+        storage.markHistoricalStageDone(for: workout)
+      }
+
       var store = VitalHealthKitStore.debug
       store.authorizationState = { _ in ([.workout: true, .workoutStream: true], [:], []) }
       var dailyWorkouts = 0
-      var streamAttempts = 0
+      var streamAttempts: [Stage] = []
       store.readResource = { resource, instruction, _, _ in
         if resource.wrapped == .workoutStream {
-          streamAttempts += 1
-          throw URLError(.networkConnectionLost)
+          streamAttempts.append(instruction.stage)
+          if instruction.stage == .historical {
+            throw URLError(.networkConnectionLost)
+          }
+
+          return (nil, [])
         }
-        if instruction.stage == .daily { dailyWorkouts += 1 }
+
+        if instruction.stage == .daily {
+          dailyWorkouts += 1
+        }
+
         return (.summary(.workout(WorkoutPatch(workouts: []))), [])
       }
       var backend = VitalClientProtocol.debug
       backend.sdkStartHistoricalStage = { _ in }
-      let client = VitalHealthKitClient(configuration: .init(value: .init()), store: store, storage: storage, vitalClient: backend)
+      let client = VitalHealthKitClient(
+        configuration: .init(value: .init()),
+        store: store,
+        storage: storage,
+        vitalClient: backend
+      )
       let completed = try await client.syncHistoricalWindows([])
-      XCTAssertFalse(completed)
-      XCTAssertTrue(storage.historicalStageDone(for: VitalHealthKitStore.remapResource(.workout)))
-      XCTAssertFalse(storage.historicalStageDone(for: VitalHealthKitStore.remapResource(.workoutStream)))
-      XCTAssertEqual(streamAttempts, emptyDomain ? 0 : 1)
-      XCTAssertEqual(dailyWorkouts, 0)
+      XCTAssertTrue(storage.historicalStageDone(for: workout))
+      let streamDone = storage.historicalStageDone(for: workoutStream)
+      if emptyDomain {
+        XCTAssertTrue(completed)
+        XCTAssertTrue(streamDone)
+        XCTAssertFalse(streamAttempts.isEmpty)
+        XCTAssertTrue(streamAttempts.allSatisfy { $0 == .daily })
+        XCTAssertEqual(dailyWorkouts, 1)
+      } else {
+        XCTAssertFalse(completed)
+        XCTAssertFalse(streamDone)
+        XCTAssertEqual(streamAttempts, [.historical])
+        XCTAssertEqual(dailyWorkouts, 0)
+      }
     }
   }
   @MainActor
