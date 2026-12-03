@@ -34,10 +34,17 @@ final class HistoricalBackfillTests: XCTestCase {
     XCTAssertTrue(condition())
   }
 
-  func state(days: Int = 90, modern: Bool = true, expiresAt: Date = .distantFuture, ingestionStart: Date = .distantPast, ingestionEnd: Date? = nil) -> LocalSyncState {
+  func state(
+    days: Int = 90,
+    modern: Bool = true,
+    expiresAt: Date = .distantFuture,
+    ingestionStart: Date = .distantPast,
+    ingestionEnd: Date? = nil,
+    teamDataPullPreferences: TeamDataPullPreferences? = nil
+  ) -> LocalSyncState {
     let end = ISO8601DateFormatter().date(from: "2026-11-27T12:00:00Z")!
     var state = LocalSyncState(status: .active, historicalStageAnchor: end, defaultDaysToBackfill: days,
-      teamDataPullPreferences: nil, ingestionStart: ingestionStart, ingestionEnd: ingestionEnd,
+      teamDataPullPreferences: teamDataPullPreferences, ingestionStart: ingestionStart, ingestionEnd: ingestionEnd,
       perDeviceActivityTS: false, expiresAt: expiresAt, reportingInterval: nil,
       params: .default)
     state.sampleQueryHistory = modern
@@ -103,13 +110,20 @@ final class HistoricalBackfillTests: XCTestCase {
     store.authorizationState = { _ in ([.body: true, .vitals(.heartRate): true], [:], []) }
     var windows: [(VitalResource, Range<Date>)] = []
     store.readResource = { resource, instruction, _, _ in
-      windows.append((resource.wrapped, instruction.query))
+      if instruction.stage == .historical {
+        windows.append((resource.wrapped, instruction.query))
+      }
       return resource.wrapped == .body ? (nil, []) : (.timeSeries(.heartRate([])), [])
     }
     var backend = VitalClientProtocol.debug
     var uploads: [(Bool, SDKHistoricalChunk?)] = []
     backend.post = { _, _, _, _, final, metadata in uploads.append((final, metadata)) }
-    backend.sdkStartHistoricalStage = { body in XCTAssertTrue(body.supportsHistoricalProgress) }
+    var registrations: [UserSDKHistoricalStageBeginBody] = []
+    backend.sdkStartHistoricalStage = { body in
+      XCTAssertTrue(body.supportsHistoricalProgress)
+      XCTAssertFalse(windows.contains { $0.0.backfillType == body.backfillType })
+      registrations.append(body)
+    }
     let client = VitalHealthKitClient(configuration: .init(value: .init()), store: store, storage: storage, vitalClient: backend)
     let completed = try await client.syncHistoricalWindows([])
     XCTAssertTrue(completed)
@@ -119,10 +133,55 @@ final class HistoricalBackfillTests: XCTestCase {
     XCTAssertEqual(uploads.filter { $0.0 }.count, 2)
     for resource in [VitalResource.body, .vitals(.heartRate)] {
       let saved = try XCTUnwrap(storage.historicalBackfill(for: VitalHealthKitStore.remapResource(resource)))
+      XCTAssertGreaterThan(windows.filter { $0.0 == resource }.count, 1)
+      let resourceRegistrations = registrations.filter { $0.backfillType == resource.backfillType }
+      XCTAssertEqual(resourceRegistrations.count, 1)
+      let registration = try XCTUnwrap(resourceRegistrations.first)
+      XCTAssertEqual(registration.rangeStart, saved.historyStart)
+      XCTAssertEqual(registration.rangeEnd, saved.historyEnd)
+
       let logs = SyncProgressStore.shared.get().backfillTypes[resource.backfillType]?.syncs.filter { $0.start == saved.logStart }
       XCTAssertEqual(logs?.count, 1)
       XCTAssertEqual(logs?.first?.lastStatus, .completed)
     }
+  }
+
+  func testWorkoutStreamRegistersWorkoutBackfillRange() async throws {
+    let overrides = """
+    {
+      "historicalDaysToPull": 90,
+      "backfillTypeOverrides": {
+        "workouts": { "historicalDaysToPull": 60 },
+        "workout_stream": { "historicalDaysToPull": 7 }
+      }
+    }
+    """
+    let preferences = try JSONDecoder().decode(TeamDataPullPreferences.self, from: Data(overrides.utf8))
+    let local = state(teamDataPullPreferences: preferences)
+    let expectedStart = local.historicalStartDate(for: .workout)
+    XCTAssertNotEqual(expectedStart, local.historicalStartDate(for: .workoutStream))
+
+    let storage = VitalHealthKitStorage(storage: .debug)
+    try storage.setLocalSyncState(local)
+    var store = VitalHealthKitStore.debug
+    store.authorizationState = { _ in ([.workoutStream: true], [:], []) }
+    store.readResource = { _, _, _, _ in (nil, []) }
+    var backend = VitalClientProtocol.debug
+    var registrations: [UserSDKHistoricalStageBeginBody] = []
+    backend.sdkStartHistoricalStage = { registrations.append($0) }
+    let client = VitalHealthKitClient(
+      configuration: .init(value: .init()),
+      store: store,
+      storage: storage,
+      vitalClient: backend
+    )
+    let completed = try await client.syncHistoricalWindows([])
+    XCTAssertTrue(completed)
+    XCTAssertEqual(registrations.count, 1)
+    let registration = try XCTUnwrap(registrations.first)
+    XCTAssertEqual(registration.backfillType, VitalResource.workoutStream.backfillType)
+    XCTAssertEqual(registration.rangeStart, expectedStart)
+    XCTAssertEqual(registration.rangeEnd, local.historicalEndDate)
   }
 
   func testUploadFailureDoesNotAdvanceCursorOrCompleteHistory() async throws {

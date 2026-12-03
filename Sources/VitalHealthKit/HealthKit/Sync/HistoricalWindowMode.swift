@@ -26,13 +26,9 @@ struct HistoricalWindowMode: SyncMode {
 
     let state = try await client.getLocalSyncState(syncID: syncID)
 
-    // Register the full historical stage before reading an individual window.
-    if
-      !client.storage.historicalStageDone(for: resource),
-      resource.wrapped != .profile
-    {
-      let historicalStart = state.historicalStartDate(for: resource.wrapped)
-      let query = historicalStart ..< state.historicalEndDate
+    // The recent window starts the backfill and can retry registration if interrupted.
+    if backfill.isRecent {
+      let query = backfill.historyStart ..< backfill.historyEnd
       try await client.beginHistoricalStage(resource, query: query, state: state)
     }
 
