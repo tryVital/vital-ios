@@ -20,40 +20,89 @@ struct HistoricalBackfill: Codable {
   }
 
   var windowStart: Date {
-    if windowEnd == historyEnd { return max(historyStart, recentStart) }
-    return max(historyStart, calendar.date(byAdding: .day, value: -30, to: windowEnd)!)
+    if windowEnd == historyEnd {
+      return max(historyStart, recentStart)
+    }
+
+    let thirtyDaysEarlier = calendar.date(byAdding: .day, value: -30, to: windowEnd)!
+    return max(historyStart, thirtyDaysEarlier)
   }
 
-  var query: Range<Date> { windowStart ..< windowEnd }
-  var isRecent: Bool { windowEnd == historyEnd }
-  var isFinal: Bool { windowStart == historyStart }
-  var emitsProgress: Bool { historyStart < Date.dateAgo(historyEnd, days: 30) }
+  var query: Range<Date> {
+    windowStart ..< windowEnd
+  }
 
-  static func make(state: LocalSyncState, resource: VitalResource, permissions: [String], timeZone: TimeZone = .current) -> HistoricalBackfill? {
-    guard state.sampleQueryHistory else { return nil }
+  var isRecent: Bool {
+    windowEnd == historyEnd
+  }
+
+  var isFinal: Bool {
+    windowStart == historyStart
+  }
+
+  var emitsProgress: Bool {
+    historyStart < Date.dateAgo(historyEnd, days: 30)
+  }
+
+  static func make(
+    state: LocalSyncState,
+    resource: VitalResource,
+    permissions: [String],
+    timeZone: TimeZone = .current
+  ) -> HistoricalBackfill? {
+    guard state.sampleQueryHistory else {
+      return nil
+    }
+
     let start = state.historicalStartDate(for: resource)
     let end = state.historicalEndDate
-    guard start < end else { return nil }
+    guard start < end else {
+      return nil
+    }
+
     var calendar = Calendar(identifier: .gregorian)
     calendar.timeZone = timeZone
-    let recent = calendar.date(byAdding: .day, value: -29, to: calendar.startOfDay(for: end))!
-    return HistoricalBackfill(historyStart: start, historyEnd: end,
-      recentStart: max(start, recent), timeZone: timeZone.identifier, permissions: permissions,
-      logStart: Date(), windowEnd: end)
+    let endDay = calendar.startOfDay(for: end)
+    let recent = calendar.date(byAdding: .day, value: -29, to: endDay)!
+
+    return HistoricalBackfill(
+      historyStart: start,
+      historyEnd: end,
+      recentStart: max(start, recent),
+      timeZone: timeZone.identifier,
+      permissions: permissions,
+      logStart: Date(),
+      windowEnd: end
+    )
   }
 
   mutating func advance() {
-    if isFinal { completed = true } else { windowEnd = windowStart }
+    if isFinal {
+      completed = true
+    } else {
+      windowEnd = windowStart
+    }
   }
 
   func chunk(isLastBatch: Bool, reportsProgress: Bool = true) -> SDKHistoricalChunk? {
+    let calendar = self.calendar
     let formatter = DateFormatter()
     formatter.locale = Locale(identifier: "en_US_POSIX")
     formatter.calendar = calendar
     formatter.timeZone = calendar.timeZone
     formatter.dateFormat = "yyyy-MM-dd"
-    return isRecent && emitsProgress ? SDKHistoricalChunk(
-      startDate: formatter.string(from: windowStart), endDate: formatter.string(from: windowEnd),
-      isLastBatch: isLastBatch && reportsProgress) : nil
+
+    guard
+      isRecent,
+      emitsProgress
+    else {
+      return nil
+    }
+
+    return SDKHistoricalChunk(
+      startDate: formatter.string(from: windowStart),
+      endDate: formatter.string(from: windowEnd),
+      isLastBatch: isLastBatch && reportsProgress
+    )
   }
 }

@@ -32,7 +32,7 @@ extension UserSDKHealthKitParams {
 }
 
 internal struct LocalSyncState: Codable {
-  var sampleQueryHistory: Bool = false
+  var sampleQueryHistory: Bool
   let status: Status?
   
   let historicalStageAnchor: Date
@@ -48,7 +48,19 @@ internal struct LocalSyncState: Codable {
 
   var params: UserSDKHealthKitParams
 
-  init(status: Status?, historicalStageAnchor: Date, defaultDaysToBackfill: Int, teamDataPullPreferences: TeamDataPullPreferences?, ingestionStart: Date, ingestionEnd: Date?, perDeviceActivityTS: Bool, expiresAt: Date, reportingInterval: Double?, params: UserSDKHealthKitParams) {
+  init(
+    status: Status?,
+    historicalStageAnchor: Date,
+    defaultDaysToBackfill: Int,
+    teamDataPullPreferences: TeamDataPullPreferences?,
+    ingestionStart: Date,
+    ingestionEnd: Date?,
+    perDeviceActivityTS: Bool,
+    expiresAt: Date,
+    reportingInterval: Double?,
+    params: UserSDKHealthKitParams,
+    sampleQueryHistory: Bool = false
+  ) {
     self.status = status
     self.historicalStageAnchor = historicalStageAnchor
     self.defaultDaysToBackfill = defaultDaysToBackfill
@@ -59,6 +71,7 @@ internal struct LocalSyncState: Codable {
     self.expiresAt = expiresAt
     self.reportingInterval = reportingInterval
     self.params = params
+    self.sampleQueryHistory = sampleQueryHistory
   }
 
   init(from decoder: any Decoder) throws {
