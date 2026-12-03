@@ -41,8 +41,8 @@ struct HistoricalWindowMode: SyncMode {
       isFinal: { hasMore in
         !hasMore && backfill.isFinal && reportsProgress
       },
-      chunk: { hasMore in
-        backfill.chunk(isLastBatch: !hasMore, reportsProgress: reportsProgress)
+      prioritizedWindow: { hasMore in
+        backfill.prioritizedWindow(done: !hasMore, reportsProgress: reportsProgress)
       }
     )
 

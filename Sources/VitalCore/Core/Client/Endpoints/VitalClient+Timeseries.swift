@@ -29,7 +29,7 @@ public extension VitalClient.TimeSeries {
     provider: Provider.Slug,
     timeZone: TimeZone,
     isFinalChunk: Bool = true,
-    historicalChunk: SDKHistoricalChunk? = nil
+    prioritizedWindow: SDKPrioritizedWindow? = nil
   ) async throws -> Void {
     let userId = try await self.client.getUserId()
     let configuration = await self.client.configuration.get()
@@ -40,7 +40,7 @@ public extension VitalClient.TimeSeries {
       provider: provider,
       data: VitalAnyEncodable(timeSeriesData.payload),
       isFinalChunk: isFinalChunk,
-      historicalChunk: historicalChunk
+      prioritizedWindow: prioritizedWindow
     )
     
     let fullPath = makePath(for: timeSeriesData.name, userId: userId)

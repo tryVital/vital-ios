@@ -31,7 +31,7 @@ struct RollingSyncMode: SyncMode {
       emptyPayload: nil,
       failFast: false,
       isFinal: { hasMore in !hasMore },
-      chunk: { _ in nil }
+      prioritizedWindow: { _ in nil }
     )
 
     return SyncPlan(

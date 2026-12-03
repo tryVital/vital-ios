@@ -1,7 +1,7 @@
 import Foundation
 
 public struct TaggedPayload: Encodable {
-  public let historicalChunk: SDKHistoricalChunk?
+  public let prioritizedWindow: SDKPrioritizedWindow?
   public let stage: String
   public let startDate: Date?
   public let endDate: Date?
@@ -16,9 +16,9 @@ public struct TaggedPayload: Encodable {
     provider: Provider.Slug = .manual,
     data: VitalAnyEncodable,
     isFinalChunk: Bool = true,
-    historicalChunk: SDKHistoricalChunk? = nil
+    prioritizedWindow: SDKPrioritizedWindow? = nil
   ) {
-    self.historicalChunk = historicalChunk
+    self.prioritizedWindow = prioritizedWindow
     self.provider = provider
     self.data = data
     self.timeZone = timeZone.identifier
@@ -64,14 +64,17 @@ public extension TaggedPayload {
 }
 
 
-public struct SDKHistoricalChunk: Encodable {
+/// Upload progress for the prioritized window, the most recent historical window.
+public struct SDKPrioritizedWindow: Encodable {
   public let startDate: String
   public let endDate: String
-  public let isLastBatch: Bool
 
-  public init(startDate: String, endDate: String, isLastBatch: Bool) {
+  /// Indicates that this upload is the last upload of the prioritized window.
+  public let done: Bool
+
+  public init(startDate: String, endDate: String, done: Bool) {
     self.startDate = startDate
     self.endDate = endDate
-    self.isLastBatch = isLastBatch
+    self.done = done
   }
 }

@@ -282,7 +282,7 @@ extension VitalHealthKitClient {
           .appleHealthKit,
           upload.timeZone ?? .current,
           upload.isFinal(hasMore),
-          upload.chunk(hasMore)
+          upload.prioritizedWindow(hasMore)
         )
         didPost = true
       } else {

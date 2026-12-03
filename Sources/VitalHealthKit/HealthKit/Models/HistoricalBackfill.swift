@@ -86,7 +86,8 @@ struct HistoricalBackfill: Codable {
     }
   }
 
-  func chunk(isLastBatch: Bool, reportsProgress: Bool = true) -> SDKHistoricalChunk? {
+  /// Builds the progress marker for the prioritized window. `done` marks its last upload.
+  func prioritizedWindow(done: Bool, reportsProgress: Bool = true) -> SDKPrioritizedWindow? {
     let calendar = self.calendar
     let formatter = DateFormatter()
     formatter.locale = Locale(identifier: "en_US_POSIX")
@@ -101,10 +102,10 @@ struct HistoricalBackfill: Codable {
       return nil
     }
 
-    return SDKHistoricalChunk(
+    return SDKPrioritizedWindow(
       startDate: formatter.string(from: windowStart),
       endDate: formatter.string(from: windowEnd),
-      isLastBatch: isLastBatch && reportsProgress
+      done: done && reportsProgress
     )
   }
 }

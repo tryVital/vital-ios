@@ -84,7 +84,7 @@ final class WorkoutStreamArchiveTests: XCTestCase {
     var historicalUploads: [UUID] = []
     var backend = VitalClientProtocol.debug
     backend.sdkStartHistoricalStage = { _ in }
-    backend.post = { data, stage, _, _, _, chunk in
+    backend.post = { data, stage, _, _, _, prioritizedWindow in
       guard case let .summary(.workoutStream(patch)) = data else {
         XCTFail("Expected a workout stream upload")
         return
@@ -92,11 +92,11 @@ final class WorkoutStreamArchiveTests: XCTestCase {
 
       switch stage {
       case .daily:
-        XCTAssertNil(chunk)
+        XCTAssertNil(prioritizedWindow)
         rollingUploads.append(contentsOf: patch.workouts.map(\.id))
 
       case .historical:
-        XCTAssertNotNil(chunk)
+        XCTAssertNotNil(prioritizedWindow)
         historicalUploads.append(contentsOf: patch.workouts.map(\.id))
       }
     }

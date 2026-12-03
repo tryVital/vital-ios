@@ -69,5 +69,5 @@ struct UploadPolicy {
   let emptyPayload: ProcessedResourceData?
   let failFast: Bool
   let isFinal: (_ hasMore: Bool) -> Bool
-  let chunk: (_ hasMore: Bool) -> SDKHistoricalChunk?
+  let prioritizedWindow: (_ hasMore: Bool) -> SDKPrioritizedWindow?
 }
