@@ -435,7 +435,6 @@ extension VitalHealthKitClient {
 
           let prioritizedResources = Set(payloads.flatMap(\.resources))
             .sorted(by: { $0.wrapped.priority < $1.wrapped.priority })
-          let containsWorkoutDelivery = prioritizedResources.contains { $0.wrapped == .workout }
           let syncsConcurrently = AppStateTracker.shared.state.status == .foreground
 
           VitalLogger.healthKit.info(
@@ -447,27 +446,11 @@ extension VitalHealthKitClient {
             continue
           }
 
-          let completed = await self.withDeadline(deliveryDeadline) {
-            if syncsConcurrently {
-              await withTaskGroup(of: Void.self) { group in
-                for resource in prioritizedResources {
-                  group.addTask {
-                    await self.sync(resource, [.healthKit])
-                  }
-                }
-              }
-            } else {
-              for resource in prioritizedResources {
-                await self.sync(resource, [.healthKit])
-              }
-            }
-
-            // Workout deliveries drain from the workout sync's post-sync hook. Use
-            // unrelated deliveries to rescue previously queued durable stream work.
-            if containsWorkoutDelivery == false {
-              await self.attemptPendingWorkoutStreamSync([.healthKit])
-            }
-          }
+          let completed = await self.syncBackgroundDeliveryBatch(
+            prioritizedResources,
+            concurrently: syncsConcurrently,
+            deadline: deliveryDeadline
+          )
 
           if completed == false {
             VitalLogger.healthKit.info("cancelled at delivery deadline", source: "BgDelivery")
@@ -482,6 +465,39 @@ extension VitalHealthKitClient {
       objectTypes: state.determinedObjectTypes,
       streamContinuation: streamContinuation
     )
+  }
+
+  func syncBackgroundDeliveryBatch(
+    _ prioritizedResources: [RemappedVitalResource],
+    concurrently: Bool,
+    deadline: DispatchTime
+  ) async -> Bool {
+    let tags: Set<SyncContextTag> = [.healthKit]
+    let containsWorkoutDelivery = prioritizedResources.contains { $0.wrapped == .workout }
+
+    return await withDeadline(deadline) {
+      if concurrently {
+        await withTaskGroup(of: Void.self) { group in
+          for resource in prioritizedResources {
+            group.addTask {
+              await self.sync(resource, tags)
+            }
+          }
+        }
+      } else {
+        for resource in prioritizedResources {
+          await self.sync(resource, tags)
+        }
+      }
+
+      // Workout deliveries drain from the workout sync's post-sync hook. Use
+      // unrelated deliveries to rescue previously queued durable stream work.
+      if !containsWorkoutDelivery {
+        await self.attemptPendingWorkoutStreamSync(tags)
+      }
+
+      await self.nudgeHistory(tags)
+    }
   }
 
   private func enableBackgroundDelivery(for sampleTypes: some Sequence<HKSampleType>) {
@@ -545,6 +561,9 @@ extension VitalHealthKitClient {
               }
             }
           }
+
+          await self.nudgeHistory([.processingTask])
+
           guard Task.isCancelled == false, execution.isExpired == false else {
             return
           }
@@ -661,6 +680,8 @@ extension VitalHealthKitClient {
             VitalLogger.healthKit.info("rescuing pending workout stream worklist", source: "Sync")
             await self.attemptPendingWorkoutStreamSync([.maintenanceTask])
           }
+
+          await self.nudgeHistory([.maintenanceTask])
         }
       }
 
@@ -838,6 +859,8 @@ extension VitalHealthKitClient {
             }
           }
         }
+
+        await self.nudgeHistory([.manual])
       }
 
       if started == false {
@@ -1069,6 +1092,7 @@ extension VitalHealthKitClient {
         .map { $0.key }
         .compactMap(VitalResource.init)
         .map(VitalHealthKitStore.remapResource(_:))
+      let resources = Set(deprioritized)
 
       // Retry previously deprioritized resources.
       //
@@ -1076,12 +1100,14 @@ extension VitalHealthKitClient {
       // `syncDeprioritizedQueue` eventually.
       await self.withUIKitBackgroundTask("vital-deprioritized-retries") {
         await withTaskGroup(of: Void.self) { group in
-          for resource in Set(deprioritized) {
+          for resource in resources {
             group.addTask {
               await self.sync(resource, [])
             }
           }
         }
+
+        await self.nudgeHistory([])
       }
     }
   }

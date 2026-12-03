@@ -6,43 +6,48 @@ import os.log
 private let workoutStreamDrain = ParkingLot().semaphore
 
 extension VitalHealthKitClient {
-  func sync(_ remappedResource: RemappedVitalResource, _ tags: Set<SyncContextTag>) async {
-    let progressStore = SyncProgressStore.shared
-    let resource = remappedResource.wrapped
-    let syncID = SyncProgress.SyncID(resource: resource, tags: tags)
+  /// Runs rolling sync for one resource, including the historical stage on legacy connections.
+  func sync(_ resource: RemappedVitalResource, _ tags: Set<SyncContextTag>) async {
+    await run(resource, tags, mode: RollingSyncMode(client: self))
+  }
 
-    guard canStartSync(resource) else {
-      return
-    }
-
-    await perform(
-      remappedResource,
-      tags,
-      mode: RollingSyncMode(client: self),
-      syncID: syncID,
-      progressStore: progressStore
-    )
-
+  /// Gives windowed history the rest of a batch's budget, after the batch's rolling syncs.
+  ///
+  /// History is scheduled across all resources, so any resource with pending history
+  /// warrants a nudge, not only the ones in the batch.
+  func nudgeHistory(_ tags: Set<SyncContextTag>) async {
     guard
       !Task.isCancelled,
-      history.claims(remappedResource)
+      !pauseSynchronization,
+      configuration.value?.mode.isAutomatic == true
     else {
       return
     }
 
-    var historicalSyncID = SyncProgress.SyncID(resource: resource, tags: tags)
+    let claimedResource = VitalResource.all
+      .lazy
+      .map(VitalHealthKitStore.remapResource)
+      .first(where: history.claims)
+
+    guard let claimedResource else {
+      return
+    }
+
+    let resource = claimedResource.wrapped
+    let historicalTags = tags.union([.historicalStage])
+    var historicalSyncID = SyncProgress.SyncID(resource: resource, tags: historicalTags)
     do {
-      if let backfill = try storage.historicalBackfill(for: remappedResource) {
+      if let backfill = try storage.historicalBackfill(for: claimedResource) {
         historicalSyncID = SyncProgress.SyncID(
           resource: resource,
-          tags: tags.union([.historicalStage]),
+          tags: historicalTags,
           start: backfill.logStart
         )
       }
 
       try await history.nudge(tags)
     } catch {
-      progressStore.recordError(historicalSyncID, error, context: "Historical windows")
+      SyncProgressStore.shared.recordError(historicalSyncID, error, context: "Historical windows")
     }
   }
 
@@ -79,7 +84,6 @@ extension VitalHealthKitClient {
     return true
   }
 
-  // Both sync and run build the sync ID and check for cancellation and pause before calling perform.
   @discardableResult
   private func perform<Mode: SyncMode>(
     _ remappedResource: RemappedVitalResource,
@@ -572,7 +576,7 @@ extension VitalHealthKitClient {
       return
     }
 
-    await self.sync(RemappedVitalResource(wrapped: .workoutStream), tags)
+    await sync(VitalHealthKitStore.remapResource(.workoutStream), tags)
   }
 }
 
