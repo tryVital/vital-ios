@@ -17,6 +17,11 @@ struct HistoricalWindowMode: SyncMode {
       start: backfill.logStart
     )
 
+    // A reset or sign-out may have replaced this backfill since the scheduler read it.
+    guard try client.storage.historicalBackfill(for: resource)?.generation == backfill.generation else {
+      throw CancellationError()
+    }
+
     let state = try await client.getLocalSyncState(syncID: syncID)
 
     // Register the full historical stage before reading an individual window.
