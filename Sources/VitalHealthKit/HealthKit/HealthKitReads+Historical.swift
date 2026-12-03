@@ -16,73 +16,174 @@ func historicalSampleQuery<Sample: HKSample, Result, SampleUnit>(
 ) async throws -> (sample: [Result], anchor: StoredAnchor?) {
   let key = type.identifier
   let checkpoint = vitalStorage.read(key: key)
-  var predicates = extraPredicate.map { [$0] } ?? []
+
+  var predicates: [NSPredicate] = []
+  if let extraPredicate {
+    predicates.append(extraPredicate)
+  }
+
   if !snapshot.isRecent {
     // Intervals ending on a boundary belong to the newer overlapping window.
     predicates.append(NSPredicate(format: "%K < %@", HKPredicateKeyPathEndDate, snapshot.windowEnd as NSDate))
   }
+
   if let cursor = checkpoint?.date {
     predicates.append(NSPredicate(format: "%K <= %@", HKPredicateKeyPathStartDate, cursor as NSDate))
-    let ids = Set((checkpoint?.vitalAnchors ?? []).compactMap { UUID(uuidString: $0.id) })
+
+    let anchors = checkpoint?.vitalAnchors ?? []
+    let ids = Set(anchors.compactMap { UUID(uuidString: $0.id) })
     if !ids.isEmpty {
-      predicates.append(NSCompoundPredicate(notPredicateWithSubpredicate: HKQuery.predicateForObjects(with: ids)))
+      let previousObjects = HKQuery.predicateForObjects(with: ids)
+      predicates.append(NSCompoundPredicate(notPredicateWithSubpredicate: previousObjects))
     }
   }
-  let pageSize = limit > 0 ? limit : 1000
-  let samples = try await querySample(healthKitStore: healthKitStore, type: type, sampleClass: sampleClass,
-    unit: (), limit: pageSize, startDate: startDate, endDate: endDate, ascending: false,
-    extraPredicates: predicates, options: [], transform: { sample, _ in sample })
+
+  let pageSize: Int
+  if limit > 0 {
+    pageSize = limit
+  } else {
+    pageSize = 1000
+  }
+
+  let samples = try await querySample(
+    healthKitStore: healthKitStore,
+    type: type,
+    sampleClass: sampleClass,
+    unit: (),
+    limit: pageSize,
+    startDate: startDate,
+    endDate: endDate,
+    ascending: false,
+    extraPredicates: predicates,
+    options: [],
+    transform: { sample, _ in sample }
+  )
+
   let cursor = samples.map(\.startDate).min() ?? checkpoint?.date
-  var boundary = samples.filter { $0.startDate == cursor }.map { VitalAnchor(id: $0.uuid.uuidString) }
-  if cursor == checkpoint?.date { boundary = Array(Set(boundary + (checkpoint?.vitalAnchors ?? []))) }
-  return (samples.compactMap { transform($0, unit) }, StoredAnchor(key: key, anchor: nil, date: cursor,
-    vitalAnchors: boundary, hasMore: samples.count == pageSize))
+  let boundarySamples = samples.filter { $0.startDate == cursor }
+  var boundaryAnchors = boundarySamples.map { VitalAnchor(id: $0.uuid.uuidString) }
+  if cursor == checkpoint?.date {
+    let previousAnchors = checkpoint?.vitalAnchors ?? []
+    boundaryAnchors = Array(Set(boundaryAnchors + previousAnchors))
+  }
+
+  let results = samples.compactMap { transform($0, unit) }
+  let anchor = StoredAnchor(
+    key: key,
+    anchor: nil,
+    date: cursor,
+    vitalAnchors: boundaryAnchors,
+    hasMore: samples.count == pageSize
+  )
+  return (results, anchor)
 }
 
 func sleepStitchingGap(sourceType: SourceType) -> TimeInterval {
-  sourceType == .phone ? 120 * 60 : 30 * 60
+  let gap: TimeInterval
+  if sourceType == .phone {
+    gap = 120 * 60
+  } else {
+    gap = 30 * 60
+  }
+
+  return gap
 }
 
 /// Complete only the groups changed by the seed query. Context never owns a daily anchor.
 func completeSleepContext(
-  _ seeds: [HKCategorySample], healthKitStore: HKHealthStore,
-  bounds: Range<Date>, predicate: NSPredicate?
+  _ seeds: [HKCategorySample],
+  healthKitStore: HKHealthStore,
+  bounds: Range<Date>,
+  predicate: NSPredicate?
 ) async throws -> [HKCategorySample] {
   func groupKey(_ sample: HKCategorySample) -> SleepGroupKey {
-    SleepGroupKey(bundleIdentifier: sample.sourceRevision.source.bundleIdentifier,
-      productType: sample.sourceRevision.productType, metadata: sampleMetadataForSleepStitching(sample))
+    SleepGroupKey(
+      bundleIdentifier: sample.sourceRevision.source.bundleIdentifier,
+      productType: sample.sourceRevision.productType,
+      metadata: sampleMetadataForSleepStitching(sample)
+    )
   }
+
   var result: [UUID: HKCategorySample] = [:]
   for (key, group) in Dictionary(grouping: seeds, by: groupKey) {
     let gap = sleepStitchingGap(sourceType: key.sourceType)
     var lower = group.map(\.startDate).min()!
     var upper = group.map(\.endDate).max()!
+
     while true {
       try Task.checkCancellation()
+
       let start = max(bounds.lowerBound, lower.addingTimeInterval(-gap))
       let end = min(bounds.upperBound, upper.addingTimeInterval(gap))
-      guard start < end else { break }
+      guard start < end else {
+        break
+      }
+
       // Exact-gap neighbours belong to the same session. At consent edges,
       // retain HealthKit's ordinary overlap eligibility instead of widening it.
-      let leftEdge = start > bounds.lowerBound
-        ? NSPredicate(format: "%K >= %@", HKPredicateKeyPathEndDate, start as NSDate)
-        : HKQuery.predicateForSamples(withStart: start, end: nil, options: [])
-      let rightEdge = end < bounds.upperBound
-        ? NSPredicate(format: "%K <= %@", HKPredicateKeyPathStartDate, end as NSDate)
-        : HKQuery.predicateForSamples(withStart: nil, end: end, options: [])
-      let samples = try await querySample(healthKitStore: healthKitStore, type: HKCategoryType.categoryType(forIdentifier: .sleepAnalysis)!,
-        sampleClass: HKCategorySample.self, unit: (), startDate: nil, endDate: nil,
-        extraPredicates: (predicate.map { [$0] } ?? []) + [leftEdge, rightEdge], options: [],
-        transform: { sample, _ in groupKey(sample) == key ? sample : nil })
-      for sample in samples { result[sample.uuid] = sample }
-      let nextLower = max(bounds.lowerBound, min(lower, samples.map(\.startDate).min() ?? lower))
-      let nextUpper = min(bounds.upperBound, max(upper, samples.map(\.endDate).max() ?? upper))
-      if nextLower == lower && nextUpper == upper { break }
+      let leftEdge: NSPredicate
+      if start > bounds.lowerBound {
+        leftEdge = NSPredicate(format: "%K >= %@", HKPredicateKeyPathEndDate, start as NSDate)
+      } else {
+        leftEdge = HKQuery.predicateForSamples(withStart: start, end: nil, options: [])
+      }
+
+      let rightEdge: NSPredicate
+      if end < bounds.upperBound {
+        rightEdge = NSPredicate(format: "%K <= %@", HKPredicateKeyPathStartDate, end as NSDate)
+      } else {
+        rightEdge = HKQuery.predicateForSamples(withStart: nil, end: end, options: [])
+      }
+
+      let sleepType = HKCategoryType.categoryType(forIdentifier: .sleepAnalysis)!
+      var predicates: [NSPredicate] = []
+      if let predicate {
+        predicates.append(predicate)
+      }
+      predicates.append(contentsOf: [leftEdge, rightEdge])
+
+      let samples: [HKCategorySample] = try await querySample(
+        healthKitStore: healthKitStore,
+        type: sleepType,
+        sampleClass: HKCategorySample.self,
+        unit: (),
+        startDate: nil,
+        endDate: nil,
+        extraPredicates: predicates,
+        options: [],
+        transform: { sample, _ in
+          guard groupKey(sample) == key else {
+            return nil
+          }
+
+          return sample
+        }
+      )
+
+      for sample in samples {
+        result[sample.uuid] = sample
+      }
+
+      let earliestStart = samples.map(\.startDate).min() ?? lower
+      let nextLower = max(bounds.lowerBound, min(lower, earliestStart))
+      let latestEnd = samples.map(\.endDate).max() ?? upper
+      let nextUpper = min(bounds.upperBound, max(upper, latestEnd))
+      if
+        nextLower == lower,
+        nextUpper == upper
+      {
+        break
+      }
+
       lower = nextLower
       upper = nextUpper
     }
+
     // Preserve the existing overlap eligibility at explicit consent boundaries.
-    for sample in group { result[sample.uuid] = sample }
+    for sample in group {
+      result[sample.uuid] = sample
+    }
   }
+
   return Array(result.values)
 }
