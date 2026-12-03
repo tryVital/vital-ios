@@ -54,8 +54,21 @@ class VitalHealthKitStorage: AnchorStorage {
   }
 
   func historicalBackfill(for resource: RemappedVitalResource) throws -> HistoricalBackfill? {
-    guard let data = storage.read("history-state/\(resource.wrapped.backfillType.rawValue)") else { return nil }
-    return try JSONDecoder().decode(HistoricalBackfill.self, from: data)
+    let backfillType = resource.wrapped.backfillType.rawValue
+    guard let data = storage.read("history-state/\(backfillType)") else {
+      return nil
+    }
+
+    do {
+      return try JSONDecoder().decode(HistoricalBackfill.self, from: data)
+    } catch {
+      VitalLogger.healthKit.error(
+        "Failed to decode backfill for \(backfillType): \(error)",
+        source: "HistoricalBackfill"
+      )
+      clearHistoricalBackfill(for: resource)
+      return nil
+    }
   }
 
   func setHistoricalBackfill(_ backfill: HistoricalBackfill, for resource: RemappedVitalResource) throws {

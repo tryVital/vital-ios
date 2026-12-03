@@ -102,6 +102,52 @@ final class HistoricalBackfillTests: XCTestCase {
     XCTAssertFalse(storage.historicalStageDone(for: resource))
   }
 
+  func testSchedulerRebuildsCorruptBackfillAndContinuesOtherResources() async throws {
+    let backing = VitalBackStorage.debug
+    let storage = VitalHealthKitStorage(storage: backing)
+    let local = state()
+    try storage.setLocalSyncState(local)
+
+    let resource = VitalHealthKitStore.remapResource(.body)
+    let original = try XCTUnwrap(HistoricalBackfill.make(state: local, resource: .body, permissions: []))
+    let oldWindowStorage = storage.historicalStorage(for: resource, backfill: original)
+    let cursor = StoredAnchor(key: "page", anchor: nil, date: original.windowStart, vitalAnchors: nil)
+    oldWindowStorage.store(entity: cursor)
+    XCTAssertNotNil(oldWindowStorage.read(key: "page"))
+    backing.store(Data("{}".utf8), "history-state/\(resource.wrapped.backfillType.rawValue)")
+
+    var store = VitalHealthKitStore.debug
+    store.authorizationState = { _ in ([.body: true, .vitals(.heartRate): true], [:], []) }
+    var bodyWindows: [Range<Date>] = []
+    store.readResource = { resource, instruction, _, _ in
+      if
+        resource.wrapped == .body,
+        instruction.stage == .historical
+      {
+        bodyWindows.append(instruction.query)
+      }
+
+      return (nil, [])
+    }
+    var backend = VitalClientProtocol.debug
+    backend.sdkStartHistoricalStage = { _ in }
+    let client = VitalHealthKitClient(
+      configuration: .init(value: .init()),
+      store: store,
+      storage: storage,
+      vitalClient: backend
+    )
+
+    let completed = try await client.syncHistoricalWindows([])
+    XCTAssertTrue(completed)
+    let recovered = try XCTUnwrap(storage.historicalBackfill(for: resource))
+    XCTAssertNotEqual(recovered.generation, original.generation)
+    XCTAssertEqual(bodyWindows.first, original.query)
+    XCTAssertNil(oldWindowStorage.read(key: "page"))
+    XCTAssertTrue(recovered.completed)
+    XCTAssertTrue(storage.historicalStageDone(for: VitalHealthKitStore.remapResource(.vitals(.heartRate))))
+  }
+
   func testSchedulingRecentAcrossResourcesBeforeOlderAndOneHistoricalLog() async throws {
     let storage = VitalHealthKitStorage(storage: .debug)
     let local = state()
