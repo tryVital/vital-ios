@@ -3,14 +3,58 @@ import HealthKit
 import os.log
 @_spi(VitalSDKInternals) import VitalCore
 
-extension VitalHealthKitClient {
+typealias HistoryHandOff = (RemappedVitalResource, Set<SyncContextTag>) async -> Void
+
+final class HistoricalBackfillCoordinator {
+  unowned let client: VitalHealthKitClient
+
+  private let historicalSerializer = ParkingLot()
+  @MainActor private var foregroundHistoricalTask: TaskHandle?
+  @MainActor private var historicalBackgroundDeadline: Task<Void, Never>?
+
+  init(client: VitalHealthKitClient) {
+    self.client = client
+  }
+
+  /// Checks whether a resource is eligible for windowed history using local routing conditions.
+  func claims(_ resource: RemappedVitalResource) -> Bool {
+    let client = self.client
+    guard
+      client.configuration.value?.mode.isAutomatic == true,
+      !client.storage.historicalStageDone(for: resource),
+      resource.wrapped != .profile
+    else {
+      return false
+    }
+
+    return true
+  }
+
+  /// Refreshes state and returns false when the caller should use rolling sync.
+  /// Otherwise, starts foreground history or runs windows inline and may advance several resources.
+  /// An existing foreground worker keeps its hand-off because the client always supplies the same function.
+  func nudge(_ tags: Set<SyncContextTag>, handOff: @escaping HistoryHandOff) async throws -> Bool {
+    let state = try await client.getLocalSyncState()
+    guard state.sampleQueryHistory else {
+      return false
+    }
+
+    if await resumeForegroundHistoricalSync(tags, handOff: handOff) {
+      return true
+    }
+
+    try await syncHistoricalWindows(tags, handOff: handOff)
+    return true
+  }
+
+  /// Starts foreground history or updates the deadline for an existing worker after an app state change.
   @MainActor
-  func updateForegroundHistoricalSync() {
+  func appStateDidChange(handOff: @escaping HistoryHandOff) {
     switch AppStateTracker.shared.state.status {
     case .foreground:
       historicalBackgroundDeadline?.cancel()
       historicalBackgroundDeadline = nil
-      resumeForegroundHistoricalSync([.foreground])
+      resumeForegroundHistoricalSync([.foreground], handOff: handOff)
 
     case .background:
       guard
@@ -20,7 +64,7 @@ extension VitalHealthKitClient {
         return
       }
 
-      historicalBackgroundDeadline = Task { @MainActor in
+      historicalBackgroundDeadline = Task { @MainActor [weak self] in
         let delay = UInt64(backgroundSyncBudget * Double(NSEC_PER_SEC))
         do {
           try await Task.sleep(nanoseconds: delay)
@@ -36,7 +80,7 @@ extension VitalHealthKitClient {
         }
 
         VitalLogger.healthKit.info("cancelled at background deadline", source: "ForegroundHistory")
-        foregroundHistoricalTask?.cancel()
+        self?.foregroundHistoricalTask?.cancel()
       }
 
     case .terminating:
@@ -47,15 +91,27 @@ extension VitalHealthKitClient {
     }
   }
 
-  /// The client owns foreground history independently of short-lived HealthKit deliveries.
+  /// Clears the foreground history state after the client cancels its current scope.
+  @MainActor
+  func reset() {
+    historicalBackgroundDeadline?.cancel()
+    historicalBackgroundDeadline = nil
+    foregroundHistoricalTask = nil
+  }
+
+  /// Starts foreground history independently of short-lived HealthKit deliveries.
   @MainActor
   @discardableResult
-  func resumeForegroundHistoricalSync(_ tags: Set<SyncContextTag>) -> Bool {
+  func resumeForegroundHistoricalSync(
+    _ tags: Set<SyncContextTag>,
+    handOff: @escaping HistoryHandOff
+  ) -> Bool {
+    let client = self.client
     guard
       AppStateTracker.shared.state.status == .foreground,
-      configuration.value?.mode.isAutomatic == true,
-      !pauseSynchronization,
-      let state = storage.getLocalSyncState(),
+      client.configuration.value?.mode.isAutomatic == true,
+      !client.pauseSynchronization,
+      let state = client.storage.getLocalSyncState(),
       state.sampleQueryHistory
     else {
       return false
@@ -66,27 +122,32 @@ extension VitalHealthKitClient {
     }
 
     var task: TaskHandle?
-    task = scope.task { @MainActor in
+    task = client.scope.task { @MainActor in
       var wasCancelled = false
       defer {
-        self.finishForegroundHistoricalSync(task, cancelled: Task.isCancelled || wasCancelled, tags: tags)
+        self.finishForegroundHistoricalSync(
+          task,
+          cancelled: Task.isCancelled || wasCancelled,
+          tags: tags,
+          handOff: handOff
+        )
       }
 
       do {
-        let authorization = try await authorizationState(store: self.store)
+        let authorization = try await authorizationState(store: client.store)
 
         let hasPendingHistory = authorization.activeResources.contains { resource in
-          self.isHistoricalResource(resource, state: state) && !self.storage.historicalStageDone(for: resource)
+          self.isHistoricalResource(resource, state: state) && !client.storage.historicalStageDone(for: resource)
         }
         guard hasPendingHistory else {
           return
         }
 
-        await self.withUIKitBackgroundTask("vital-foreground-history") { @MainActor in
+        await client.withUIKitBackgroundTask("vital-foreground-history") { @MainActor in
           defer { wasCancelled = Task.isCancelled }
 
           do {
-            try await self.syncHistoricalWindows(tags)
+            try await self.syncHistoricalWindows(tags, handOff: handOff)
           } catch is CancellationError {
             VitalLogger.healthKit.info("cancelled", source: "ForegroundHistory")
           } catch {
@@ -98,7 +159,7 @@ extension VitalHealthKitClient {
       }
     } onCancel: {
       Task { @MainActor in
-        self.finishForegroundHistoricalSync(task, cancelled: true, tags: tags)
+        client.history.finishForegroundHistoricalSync(task, cancelled: true, tags: tags, handOff: handOff)
       }
     }
 
@@ -107,7 +168,12 @@ extension VitalHealthKitClient {
   }
 
   @MainActor
-  private func finishForegroundHistoricalSync(_ task: TaskHandle?, cancelled: Bool, tags: Set<SyncContextTag>) {
+  private func finishForegroundHistoricalSync(
+    _ task: TaskHandle?,
+    cancelled: Bool,
+    tags: Set<SyncContextTag>,
+    handOff: @escaping HistoryHandOff
+  ) {
     guard
       let task,
       foregroundHistoricalTask === task
@@ -115,20 +181,24 @@ extension VitalHealthKitClient {
       return
     }
 
-    historicalBackgroundDeadline?.cancel()
-    historicalBackgroundDeadline = nil
-    foregroundHistoricalTask = nil
+    reset()
 
     // A foreground transition can arrive before a cancelled worker finishes unwinding.
     if cancelled {
-      resumeForegroundHistoricalSync(tags)
+      resumeForegroundHistoricalSync(tags, handOff: handOff)
     }
   }
 
   /// One scheduler owns all historical windows so older reads cannot overtake
   /// another resource's recent window or its dependent workout streams.
   @discardableResult
-  func syncHistoricalWindows(_ tags: Set<SyncContextTag>) async throws -> Bool {
+  func syncHistoricalWindows(
+    _ tags: Set<SyncContextTag>,
+    handOff: HistoryHandOff
+  ) async throws -> Bool {
+    let client = self.client
+    let storage = client.storage
+
     while !historicalSerializer.tryTo(.enable) {
       try await historicalSerializer.parkIfNeeded()
     }
@@ -154,15 +224,15 @@ extension VitalHealthKitClient {
     while true {
       try Task.checkCancellation()
 
-      let state = try await getLocalSyncState()
+      let state = try await client.getLocalSyncState()
       guard
-        configuration.value?.mode.isAutomatic == true,
+        client.configuration.value?.mode.isAutomatic == true,
         state.sampleQueryHistory
       else {
         return true
       }
 
-      let authorization = try await authorizationState(store: store)
+      let authorization = try await authorizationState(store: client.store)
       let permissions = (grantedPermissions(from: authorization.askedPermissions) ?? []).sorted()
       let resources = authorization.activeResources.filter { isHistoricalResource($0, state: state) }
 
@@ -243,7 +313,7 @@ extension VitalHealthKitClient {
             continue
           }
 
-          await sync(resource, tags)
+          await handOff(resource, tags)
         }
 
         return failed.isEmpty
@@ -252,8 +322,8 @@ extension VitalHealthKitClient {
       let waitsForStreams = resource.wrapped == .workout
         && state.params.workoutStream
         && resources.contains(VitalHealthKitStore.remapResource(.workoutStream))
-      let mode = HistoricalWindowMode(client: self, backfill: before, reportsProgress: !waitsForStreams)
-      await run(resource, tags, mode: mode)
+      let mode = HistoricalWindowMode(client: client, backfill: before, reportsProgress: !waitsForStreams)
+      await client.run(resource, tags, mode: mode)
 
       guard
         let after = try storage.historicalBackfill(for: resource),

@@ -138,7 +138,7 @@ final class HistoricalBackfillTests: XCTestCase {
       vitalClient: backend
     )
 
-    let completed = try await client.syncHistoricalWindows([])
+    let completed = try await client.history.syncHistoricalWindows([], handOff: client.dailyHandOff)
     XCTAssertTrue(completed)
     let recovered = try XCTUnwrap(storage.historicalBackfill(for: resource))
     XCTAssertNotEqual(recovered.generation, original.generation)
@@ -171,7 +171,7 @@ final class HistoricalBackfillTests: XCTestCase {
       registrations.append(body)
     }
     let client = VitalHealthKitClient(configuration: .init(value: .init()), store: store, storage: storage, vitalClient: backend)
-    let completed = try await client.syncHistoricalWindows([])
+    let completed = try await client.history.syncHistoricalWindows([], handOff: client.dailyHandOff)
     XCTAssertTrue(completed)
     XCTAssertEqual(windows.prefix(2).map { $0.1.upperBound }, [local.historicalEndDate, local.historicalEndDate])
     XCTAssertEqual(Set(windows.prefix(2).map { $0.0 }).count, 2)
@@ -221,7 +221,7 @@ final class HistoricalBackfillTests: XCTestCase {
       storage: storage,
       vitalClient: backend
     )
-    let completed = try await client.syncHistoricalWindows([])
+    let completed = try await client.history.syncHistoricalWindows([], handOff: client.dailyHandOff)
     XCTAssertTrue(completed)
     XCTAssertEqual(registrations.count, 1)
     let registration = try XCTUnwrap(registrations.first)
@@ -241,14 +241,14 @@ final class HistoricalBackfillTests: XCTestCase {
     backend.post = { _, _, _, _, _, _ in if fail { throw URLError(.networkConnectionLost) } }
     backend.sdkStartHistoricalStage = { body in XCTAssertTrue(body.supportsHistoricalProgress) }
     let client = VitalHealthKitClient(configuration: .init(value: .init()), store: store, storage: storage, vitalClient: backend)
-    let failed = try await client.syncHistoricalWindows([])
+    let failed = try await client.history.syncHistoricalWindows([], handOff: client.dailyHandOff)
     XCTAssertFalse(failed)
     let resource = VitalHealthKitStore.remapResource(.body)
     let saved = try XCTUnwrap(storage.historicalBackfill(for: resource))
     XCTAssertEqual(saved.windowEnd, saved.historyEnd)
     XCTAssertFalse(storage.historicalStageDone(for: resource))
     fail = false
-    let retried = try await client.syncHistoricalWindows([])
+    let retried = try await client.history.syncHistoricalWindows([], handOff: client.dailyHandOff)
     XCTAssertTrue(retried)
     XCTAssertTrue(storage.historicalStageDone(for: resource))
   }
@@ -267,13 +267,13 @@ final class HistoricalBackfillTests: XCTestCase {
     backend.post = { _, _, _, _, final, metadata in uploads.append((final, metadata?.isLastBatch == true)) }
     backend.sdkStartHistoricalStage = { body in XCTAssertTrue(body.supportsHistoricalProgress) }
     let client = VitalHealthKitClient(configuration: .init(value: .init()), store: store, storage: storage, vitalClient: backend)
-    let failed = try await client.syncHistoricalWindows([])
+    let failed = try await client.history.syncHistoricalWindows([], handOff: client.dailyHandOff)
     XCTAssertFalse(failed)
     XCTAssertEqual(uploads.count, 1)
     XCTAssertFalse(uploads[0].0)
     XCTAssertFalse(uploads[0].1)
     failStream = false
-    let retried = try await client.syncHistoricalWindows([])
+    let retried = try await client.history.syncHistoricalWindows([], handOff: client.dailyHandOff)
     XCTAssertTrue(retried)
     XCTAssertEqual(uploads.filter { $0.0 }.count, 1)
     XCTAssertEqual(uploads.filter { $0.1 }.count, 1)
@@ -297,7 +297,7 @@ final class HistoricalBackfillTests: XCTestCase {
     }
     backend.sdkStartHistoricalStage = { body in XCTAssertTrue(body.supportsHistoricalProgress) }
     let client = VitalHealthKitClient(configuration: .init(value: .init()), store: store, storage: storage, vitalClient: backend)
-    let result = try await client.syncHistoricalWindows([])
+    let result = try await client.history.syncHistoricalWindows([], handOff: client.dailyHandOff)
     XCTAssertFalse(result)
     XCTAssertEqual(attempts, 1)
     let resource = VitalHealthKitStore.remapResource(.body)
@@ -335,7 +335,7 @@ final class HistoricalBackfillTests: XCTestCase {
       var backend = VitalClientProtocol.debug
       backend.sdkStartHistoricalStage = { body in XCTAssertTrue(body.supportsHistoricalProgress) }
       let client = VitalHealthKitClient(configuration: .init(value: .init()), store: store, storage: storage, vitalClient: backend)
-      let completed = try await client.syncHistoricalWindows([])
+      let completed = try await client.history.syncHistoricalWindows([], handOff: client.dailyHandOff)
       XCTAssertTrue(completed)
       XCTAssertEqual(daily.count, 1)
       let cutoff = max(local.historicalStartDate(for: .body), Date.dateAgo(local.historicalStageAnchor, days: 7))
@@ -380,7 +380,7 @@ final class HistoricalBackfillTests: XCTestCase {
         if final { finalMarkers += 1 }
       }
       let client = VitalHealthKitClient(configuration: .init(value: .init()), store: store, storage: storage, vitalClient: backend)
-      let completed = try await client.syncHistoricalWindows([])
+      let completed = try await client.history.syncHistoricalWindows([], handOff: client.dailyHandOff)
       XCTAssertTrue(completed)
       XCTAssertTrue(storage.historicalStageDone(for: resource))
       XCTAssertEqual(finalMarkers, 1)
@@ -400,11 +400,11 @@ final class HistoricalBackfillTests: XCTestCase {
     var backend = VitalClientProtocol.debug
     backend.sdkStartHistoricalStage = { _ in if fail { throw URLError(.networkConnectionLost) } }
     let client = VitalHealthKitClient(configuration: .init(value: .init()), store: store, storage: storage, vitalClient: backend)
-    let failed = try await client.syncHistoricalWindows([])
+    let failed = try await client.history.syncHistoricalWindows([], handOff: client.dailyHandOff)
     XCTAssertFalse(failed)
     let saved = try XCTUnwrap(storage.historicalBackfill(for: VitalHealthKitStore.remapResource(.body)))
     fail = false
-    let retried = try await client.syncHistoricalWindows([])
+    let retried = try await client.history.syncHistoricalWindows([], handOff: client.dailyHandOff)
     XCTAssertTrue(retried)
     let logs = SyncProgressStore.shared.get().backfillTypes[VitalResource.body.backfillType]?.syncs.filter { $0.start == saved.logStart }
     XCTAssertEqual(logs?.count, 1)
@@ -425,7 +425,7 @@ final class HistoricalBackfillTests: XCTestCase {
     backend.post = { _, _, _, _, _, _ in if failUpload { throw URLError(.networkConnectionLost) } }
     backend.sdkStateSync = { _ in throw URLError(.networkConnectionLost) }
     let client = VitalHealthKitClient(configuration: .init(value: .init()), store: store, storage: storage, vitalClient: backend)
-    let first = try await client.syncHistoricalWindows([])
+    let first = try await client.history.syncHistoricalWindows([], handOff: client.dailyHandOff)
     XCTAssertFalse(first)
     let resource = VitalHealthKitStore.remapResource(.body)
     let saved = try XCTUnwrap(storage.historicalBackfill(for: resource))
@@ -434,7 +434,7 @@ final class HistoricalBackfillTests: XCTestCase {
     XCTAssertEqual(SyncProgressStore.shared.get().backfillTypes[resource.wrapped.backfillType]?.latestSync?.start, saved.logStart)
     try storage.setLocalSyncState(original)
     failUpload = false
-    let completed = try await client.syncHistoricalWindows([])
+    let completed = try await client.history.syncHistoricalWindows([], handOff: client.dailyHandOff)
     XCTAssertTrue(completed)
     let logs = SyncProgressStore.shared.get().backfillTypes[resource.wrapped.backfillType]?.syncs.filter { $0.start == saved.logStart }
     XCTAssertEqual(logs?.count, 1)
@@ -459,13 +459,13 @@ final class HistoricalBackfillTests: XCTestCase {
     var backend = VitalClientProtocol.debug
     backend.sdkStartHistoricalStage = { _ in }
     let client = VitalHealthKitClient(configuration: .init(value: .init()), store: store, storage: storage, vitalClient: backend)
-    let first = try await client.syncHistoricalWindows([])
+    let first = try await client.history.syncHistoricalWindows([], handOff: client.dailyHandOff)
     XCTAssertFalse(first)
     XCTAssertEqual(bodyAttempts, 1)
     XCTAssertFalse(storage.historicalStageDone(for: VitalHealthKitStore.remapResource(.body)))
     XCTAssertTrue(storage.historicalStageDone(for: VitalHealthKitStore.remapResource(.vitals(.heartRate))))
     failBody = false
-    let retried = try await client.syncHistoricalWindows([])
+    let retried = try await client.history.syncHistoricalWindows([], handOff: client.dailyHandOff)
     XCTAssertTrue(retried)
     XCTAssertTrue(storage.historicalStageDone(for: VitalHealthKitStore.remapResource(.body)))
   }
@@ -485,7 +485,7 @@ final class HistoricalBackfillTests: XCTestCase {
     var backend = VitalClientProtocol.debug
     backend.sdkStartHistoricalStage = { _ in }
     let client = VitalHealthKitClient(configuration: .init(value: .init()), store: store, storage: storage, vitalClient: backend)
-    let completed = try await client.syncHistoricalWindows([])
+    let completed = try await client.history.syncHistoricalWindows([], handOff: client.dailyHandOff)
     XCTAssertTrue(completed)
     XCTAssertTrue(contexts.contains { $0.0 == .historical })
     XCTAssertTrue(contexts.contains { $0.0 == .daily })
@@ -526,7 +526,7 @@ final class HistoricalBackfillTests: XCTestCase {
         storage: storage,
         vitalClient: backend
       )
-      let completed = try await client.syncHistoricalWindows([])
+      let completed = try await client.history.syncHistoricalWindows([], handOff: client.dailyHandOff)
       XCTAssertTrue(completed)
       XCTAssertEqual(reads, [.daily])
       XCTAssertEqual(registrations, 0)
@@ -595,7 +595,7 @@ final class HistoricalBackfillTests: XCTestCase {
       storage: storage,
       vitalClient: backend
     )
-    let completed = try await client.syncHistoricalWindows([])
+    let completed = try await client.history.syncHistoricalWindows([], handOff: client.dailyHandOff)
     XCTAssertTrue(completed)
     XCTAssertEqual(dailyQueries, [start ..< end])
     XCTAssertEqual(uploads, [payload])
@@ -643,7 +643,7 @@ final class HistoricalBackfillTests: XCTestCase {
         storage: storage,
         vitalClient: backend
       )
-      let completed = try await client.syncHistoricalWindows([])
+      let completed = try await client.history.syncHistoricalWindows([], handOff: client.dailyHandOff)
       XCTAssertTrue(storage.historicalStageDone(for: workout))
       let streamDone = storage.historicalStageDone(for: workoutStream)
       if emptyDomain {
@@ -697,7 +697,7 @@ final class HistoricalBackfillTests: XCTestCase {
     XCTAssertEqual(recent, 1)
     try await Task.sleep(nanoseconds: 50_000_000)
     let afterCompletion = reads
-    client.updateForegroundHistoricalSync()
+    client.history.appStateDidChange(handOff: client.dailyHandOff)
     try await Task.sleep(nanoseconds: 50_000_000)
     XCTAssertEqual(reads, afterCompletion)
   }
@@ -738,13 +738,13 @@ final class HistoricalBackfillTests: XCTestCase {
     await waitUntil { blocked.value == true }
     let checkpoint = try XCTUnwrap(storage.historicalBackfill(for: resource))
     AppStateTracker.shared.transition(to: .background)
-    client.updateForegroundHistoricalSync()
+    client.history.appStateDidChange(handOff: client.dailyHandOff)
     await waitUntil(timeout: 25) { cancelled.value == true }
     XCTAssertFalse(storage.historicalStageDone(for: resource))
     XCTAssertEqual(try storage.historicalBackfill(for: resource)?.windowEnd, checkpoint.windowEnd)
     XCTAssertEqual(recent, 1)
     AppStateTracker.shared.transition(to: .foreground)
-    client.updateForegroundHistoricalSync()
+    client.history.appStateDidChange(handOff: client.dailyHandOff)
     await waitUntil { storage.historicalStageDone(for: resource) }
     XCTAssertEqual(recent, 1)
     XCTAssertEqual(final, 1)
@@ -773,7 +773,7 @@ final class HistoricalBackfillTests: XCTestCase {
     backend.sdkStartHistoricalStage = { XCTAssertFalse($0.supportsHistoricalProgress) }
     backend.post = { _, _, _, _, final, chunk in XCTAssertTrue(final); XCTAssertNil(chunk) }
     let client = VitalHealthKitClient(configuration: .init(value: .init()), store: store, storage: storage, vitalClient: backend)
-    client.updateForegroundHistoricalSync()
+    client.history.appStateDidChange(handOff: client.dailyHandOff)
     await client.sync(resource, [.healthKit])
     XCTAssertTrue(storage.historicalStageDone(for: resource))
     XCTAssertEqual(reads, 1)
@@ -801,21 +801,24 @@ final class HistoricalBackfillTests: XCTestCase {
     var backend = VitalClientProtocol.debug
     backend.sdkStartHistoricalStage = { _ in }
     let client = VitalHealthKitClient(configuration: .init(value: .init()), store: store, storage: storage, vitalClient: backend)
-    XCTAssertTrue(client.resumeForegroundHistoricalSync([.healthKit]))
+    XCTAssertTrue(client.history.resumeForegroundHistoricalSync(
+      [.healthKit],
+      handOff: client.dailyHandOff
+    ))
     AppStateTracker.shared.transition(to: .terminating)
-    client.updateForegroundHistoricalSync()
+    client.history.appStateDidChange(handOff: client.dailyHandOff)
     let reset = Task { await client.resetAutoSync() }
     await waitUntil { disabling.value == true && unblockReset.value != nil }
     AppStateTracker.shared.transition(to: .foreground)
     let before = reads
-    client.updateForegroundHistoricalSync()
+    client.history.appStateDidChange(handOff: client.dailyHandOff)
     try await Task.sleep(nanoseconds: 50_000_000)
     XCTAssertEqual(reads, before)
     unblockReset.value?.resume(returning: ())
     await reset.value
     XCTAssertNil(storage.getLocalSyncState())
     try storage.setLocalSyncState(state())
-    client.updateForegroundHistoricalSync()
+    client.history.appStateDidChange(handOff: client.dailyHandOff)
     await waitUntil { storage.historicalStageDone(for: resource) }
   }
 }

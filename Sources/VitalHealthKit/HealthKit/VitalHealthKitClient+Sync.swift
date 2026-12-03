@@ -13,11 +13,7 @@ extension VitalHealthKitClient {
       return
     }
 
-    if
-      configuration.value?.mode.isAutomatic == true,
-      !storage.historicalStageDone(for: remappedResource),
-      resource != .profile
-    {
+    if history.claims(remappedResource) {
       do {
         if let backfill = try storage.historicalBackfill(for: remappedResource) {
           syncID = SyncProgress.SyncID(
@@ -27,13 +23,7 @@ extension VitalHealthKitClient {
           )
         }
 
-        let state = try await getLocalSyncState()
-        if state.sampleQueryHistory {
-          if await resumeForegroundHistoricalSync(tags) {
-            return
-          }
-
-          _ = try await syncHistoricalWindows(tags)
+        if try await history.nudge(tags, handOff: dailyHandOff) {
           return
         }
       } catch {
@@ -49,6 +39,11 @@ extension VitalHealthKitClient {
       syncID: syncID,
       progressStore: progressStore
     )
+  }
+
+  /// Runs rolling sync for a resource handed off by the history scheduler.
+  func dailyHandOff(_ resource: RemappedVitalResource, _ tags: Set<SyncContextTag>) async {
+    await run(resource, tags, mode: RollingSyncMode(client: self))
   }
 
   func run<Mode: SyncMode>(

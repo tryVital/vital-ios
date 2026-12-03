@@ -97,9 +97,7 @@ public enum PermissionOutcome: Equatable, Sendable {
 
   let configuration: ProtectedBox<Configuration>
 
-  let historicalSerializer = ParkingLot()
-  @MainActor var foregroundHistoricalTask: TaskHandle?
-  @MainActor var historicalBackgroundDeadline: Task<Void, Never>?
+  private(set) lazy var history = HistoricalBackfillCoordinator(client: self)
   let syncSerializerLock = NSLock()
   var syncSerializer: [RemappedVitalResource: ParkingLot] = [:]
 
@@ -132,6 +130,9 @@ public enum PermissionOutcome: Equatable, Sendable {
     self._status = PassthroughSubject<Status, Never>()
 
     super.init()
+
+    // Initialize the coordinator before sync can be called from concurrent tasks.
+    _ = history
   }
 
   private static func bind(_ client: VitalHealthKitClient, core: VitalClient) {
@@ -149,7 +150,7 @@ public enum PermissionOutcome: Equatable, Sendable {
 
     AppStateTracker.shared.register { state in
       Task { @MainActor in
-        client.updateForegroundHistoricalSync()
+        client.history.appStateDidChange(handOff: client.dailyHandOff)
       }
 
       switch state.status {
@@ -856,9 +857,7 @@ extension VitalHealthKitClient {
 
     // Keep the cancelled scope installed until foreground-visible state is cleared.
     await MainActor.run {
-      historicalBackgroundDeadline?.cancel()
-      historicalBackgroundDeadline = nil
-      foregroundHistoricalTask = nil
+      history.reset()
       backgroundDeliveryTask = nil
       backgroundDeliveryEnabled.set(value: false)
       SyncProgressStore.shared.clear()
