@@ -6,17 +6,19 @@ struct HistoricalWindowMode: SyncMode {
   let backfill: HistoricalBackfill
   let reportsProgress: Bool
 
+  func syncID(for resource: RemappedVitalResource, tags: Set<SyncContextTag>) -> SyncProgress.SyncID {
+    SyncProgress.SyncID(
+      resource: resource.wrapped,
+      tags: tags.union([.historicalStage]),
+      start: backfill.logStart
+    )
+  }
+
   func admit(_ resource: RemappedVitalResource, _ tags: Set<SyncContextTag>) async throws -> Bool {
     true
   }
 
-  func plan(_ resource: RemappedVitalResource, syncID: inout SyncProgress.SyncID) async throws -> SyncPlan? {
-    syncID = SyncProgress.SyncID(
-      resource: resource.wrapped,
-      tags: syncID.tags.union([.historicalStage]),
-      start: backfill.logStart
-    )
-
+  func plan(_ resource: RemappedVitalResource, syncID: SyncProgress.SyncID) async throws -> SyncPlan? {
     // A reset or sign-out may have replaced this backfill since the scheduler read it.
     guard try client.storage.historicalBackfill(for: resource)?.generation == backfill.generation else {
       throw CancellationError()
@@ -91,9 +93,9 @@ struct HistoricalWindowMode: SyncMode {
     return window.completed
   }
 
-  func didComplete() {}
+  func willEndSuccessfulSync() {}
 
-  func didSucceed(
+  func didEndSuccessfulSync(
     _ resource: RemappedVitalResource,
     _ tags: Set<SyncContextTag>,
     state: LocalSyncState,

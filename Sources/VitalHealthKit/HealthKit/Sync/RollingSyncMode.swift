@@ -4,11 +4,15 @@ import Foundation
 struct RollingSyncMode: SyncMode {
   let client: VitalHealthKitClient
 
+  func syncID(for resource: RemappedVitalResource, tags: Set<SyncContextTag>) -> SyncProgress.SyncID {
+    SyncProgress.SyncID(resource: resource.wrapped, tags: tags)
+  }
+
   func admit(_ resource: RemappedVitalResource, _ tags: Set<SyncContextTag>) async throws -> Bool {
     try await client.prioritizeSync(resource, tags)
   }
 
-  func plan(_ resource: RemappedVitalResource, syncID: inout SyncProgress.SyncID) async throws -> SyncPlan? {
+  func plan(_ resource: RemappedVitalResource, syncID: SyncProgress.SyncID) async throws -> SyncPlan? {
     let (instruction, state) = try await computeSyncInstruction(resource, syncID: syncID)
 
     // An ingestion end at or before the fixed cutoff leaves no permitted daily interval.
@@ -78,11 +82,11 @@ struct RollingSyncMode: SyncMode {
     return (instruction, state)
   }
 
-  func didComplete() {
+  func willEndSuccessfulSync() {
     client.scheduleDeprioritizedResourceRetries()
   }
 
-  func didSucceed(
+  func didEndSuccessfulSync(
     _ resource: RemappedVitalResource,
     _ tags: Set<SyncContextTag>,
     state: LocalSyncState,

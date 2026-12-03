@@ -42,7 +42,13 @@ extension VitalHealthKitClient {
       }
     }
 
-    await run(remappedResource, tags, mode: RollingSyncMode(client: self), syncID: syncID, progressStore: progressStore)
+    await perform(
+      remappedResource,
+      tags,
+      mode: RollingSyncMode(client: self),
+      syncID: syncID,
+      progressStore: progressStore
+    )
   }
 
   func run<Mode: SyncMode>(
@@ -52,13 +58,13 @@ extension VitalHealthKitClient {
   ) async {
     let progressStore = SyncProgressStore.shared
     let resource = remappedResource.wrapped
-    let syncID = SyncProgress.SyncID(resource: resource, tags: tags)
+    let syncID = mode.syncID(for: remappedResource, tags: tags)
 
     guard canStartSync(resource) else {
       return
     }
 
-    await run(remappedResource, tags, mode: mode, syncID: syncID, progressStore: progressStore)
+    await perform(remappedResource, tags, mode: mode, syncID: syncID, progressStore: progressStore)
   }
 
   private func canStartSync(_ resource: VitalResource) -> Bool {
@@ -77,8 +83,8 @@ extension VitalHealthKitClient {
     return true
   }
 
-  // The routing path checks cancellation and pause before it looks up historical state.
-  private func run<Mode: SyncMode>(
+  // Both sync and run build the sync ID and check for cancellation and pause before calling perform.
+  private func perform<Mode: SyncMode>(
     _ remappedResource: RemappedVitalResource,
     _ tags: Set<SyncContextTag>,
     mode: Mode,
@@ -160,7 +166,7 @@ extension VitalHealthKitClient {
     // Pay extra attention when doing early exits with returns and throws.
     func syncEnded(success: Bool) async {
       if success {
-        mode.didComplete()
+        mode.willEndSuccessfulSync()
       }
 
       await progressReporter.syncEnded(syncID)
@@ -169,7 +175,7 @@ extension VitalHealthKitClient {
     let plan: SyncPlan?
 
     do {
-      plan = try await mode.plan(remappedResource, syncID: &syncID)
+      plan = try await mode.plan(remappedResource, syncID: syncID)
       if plan?.instruction.stage == .historical {
         syncID.tags.insert(.historicalStage)
       }
@@ -458,7 +464,7 @@ extension VitalHealthKitClient {
       return
     }
 
-    await mode.didSucceed(remappedResource, tags, state: state, configuration: configuration)
+    await mode.didEndSuccessfulSync(remappedResource, tags, state: state, configuration: configuration)
   }
 
   func beginHistoricalStage(

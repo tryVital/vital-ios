@@ -2,14 +2,15 @@ import Foundation
 @_spi(VitalSDKInternals) import VitalCore
 
 protocol SyncMode {
+  func syncID(for resource: RemappedVitalResource, tags: Set<SyncContextTag>) -> SyncProgress.SyncID
   func admit(_ resource: RemappedVitalResource, _ tags: Set<SyncContextTag>) async throws -> Bool
-  func plan(_ resource: RemappedVitalResource, syncID: inout SyncProgress.SyncID) async throws -> SyncPlan?
+  func plan(_ resource: RemappedVitalResource, syncID: SyncProgress.SyncID) async throws -> SyncPlan?
 
-  // Retries are scheduled before progress reporting ends.
-  func didComplete()
+  /// Called on success before progress reporting ends.
+  func willEndSuccessfulSync()
 
-  // Follow-up syncs can acquire the resource serializer after it has been released.
-  func didSucceed(
+  /// Called on success after releasing the resource serializer, provided the task has not been cancelled.
+  func didEndSuccessfulSync(
     _ resource: RemappedVitalResource,
     _ tags: Set<SyncContextTag>,
     state: LocalSyncState,
