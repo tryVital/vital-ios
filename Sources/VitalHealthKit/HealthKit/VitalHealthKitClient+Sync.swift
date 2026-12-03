@@ -166,11 +166,11 @@ extension VitalHealthKitClient {
       await progressReporter.syncEnded(syncID)
     }
 
-    let plan: SyncPlan
+    let plan: SyncPlan?
 
     do {
       plan = try await mode.plan(remappedResource, syncID: &syncID)
-      if plan.instruction.stage == .historical {
+      if plan?.instruction.stage == .historical {
         syncID.tags.insert(.historicalStage)
       }
     } catch let error {
@@ -188,18 +188,19 @@ extension VitalHealthKitClient {
     progressStore.recordSync(syncID, .started)
     progressReporter.syncBegin(syncID)
 
-    let instruction = plan.instruction
-    let state = plan.state
-    let upload = plan.upload
-
-    VitalLogger.healthKit.info("[\(description)] \(instruction)", source: "Sync")
-
-    if plan.isEmptyDailyRange {
+    guard let plan else {
+      VitalLogger.healthKit.info("[\(description)] nothing to sync (empty daily range)", source: "Sync")
       progressStore.recordSync(syncID, .noData)
       _status.send(.nothingToSync(resource))
       await syncEnded(success: true)
       return
     }
+
+    let instruction = plan.instruction
+    let state = plan.state
+    let upload = plan.upload
+
+    VitalLogger.healthKit.info("[\(description)] \(instruction)", source: "Sync")
 
     // Signal syncing (so the consumer can convey it to the user)
     _status.send(.syncing(resource))
@@ -460,6 +461,21 @@ extension VitalHealthKitClient {
     await mode.didSucceed(remappedResource, tags, state: state, configuration: configuration)
   }
 
+  func beginHistoricalStage(
+    _ resource: RemappedVitalResource,
+    query: Range<Date>,
+    state: LocalSyncState
+  ) async throws {
+    try await vitalClient.sdkStartHistoricalStage(
+      UserSDKHistoricalStageBeginBody(
+        rangeStart: query.lowerBound,
+        rangeEnd: query.upperBound,
+        backfillType: resource.wrapped.backfillType,
+        supportsHistoricalProgress: state.sampleQueryHistory
+      )
+    )
+  }
+
   fileprivate func prioritizeSync(
     _ remappedResource: RemappedVitalResource,
     _ tags: Set<SyncContextTag>
@@ -548,7 +564,7 @@ private enum PipelineStage {
 
 protocol SyncMode {
   func admit(_ resource: RemappedVitalResource, _ tags: Set<SyncContextTag>) async throws -> Bool
-  func plan(_ resource: RemappedVitalResource, syncID: inout SyncProgress.SyncID) async throws -> SyncPlan
+  func plan(_ resource: RemappedVitalResource, syncID: inout SyncProgress.SyncID) async throws -> SyncPlan?
 
   // Retries are scheduled before progress reporting ends.
   func didComplete()
@@ -567,7 +583,6 @@ struct SyncPlan {
   let state: LocalSyncState
   let anchors: VitalHealthKitStorage
   let upload: UploadPolicy
-  let isEmptyDailyRange: Bool
 
   // Returns whether the historical stage is complete after this run.
   let commit: () throws -> Bool
@@ -598,8 +613,18 @@ private struct RollingSyncMode: SyncMode {
     try await client.prioritizeSync(resource, tags)
   }
 
-  func plan(_ resource: RemappedVitalResource, syncID: inout SyncProgress.SyncID) async throws -> SyncPlan {
+  func plan(_ resource: RemappedVitalResource, syncID: inout SyncProgress.SyncID) async throws -> SyncPlan? {
     let (instruction, state) = try await computeSyncInstruction(resource, syncID: syncID)
+
+    // An ingestion end at or before the fixed cutoff leaves no permitted daily interval.
+    if
+      state.sampleQueryHistory,
+      instruction.stage == .daily,
+      instruction.query.isEmpty
+    {
+      return nil
+    }
+
     let upload = UploadPolicy(
       stage: instruction.taggedPayloadStage,
       timeZone: nil,
@@ -608,15 +633,12 @@ private struct RollingSyncMode: SyncMode {
       isFinal: { hasMore in !hasMore },
       chunk: { _ in nil }
     )
-    // An ingestion end at or before the fixed cutoff leaves no permitted daily interval.
-    let isEmptyDailyRange = state.sampleQueryHistory && instruction.stage == .daily && instruction.query.isEmpty
 
     return SyncPlan(
       instruction: instruction,
       state: state,
       anchors: client.storage,
       upload: upload,
-      isEmptyDailyRange: isEmptyDailyRange,
       commit: {
         client.storage.markHistoricalStageDone(for: resource)
         return true
@@ -624,7 +646,7 @@ private struct RollingSyncMode: SyncMode {
     )
   }
 
-  func computeSyncInstruction(
+  private func computeSyncInstruction(
     _ resource: RemappedVitalResource,
     syncID: SyncProgress.SyncID
   ) async throws -> (SyncInstruction, LocalSyncState) {
@@ -656,14 +678,7 @@ private struct RollingSyncMode: SyncMode {
 
     let query = historicalStart ..< historicalEnd
     let instruction = SyncInstruction(stage: .historical, query: query)
-    try await client.vitalClient.sdkStartHistoricalStage(
-      UserSDKHistoricalStageBeginBody(
-        rangeStart: query.lowerBound,
-        rangeEnd: query.upperBound,
-        backfillType: resource.wrapped.backfillType,
-        supportsHistoricalProgress: state.sampleQueryHistory
-      )
-    )
+    try await client.beginHistoricalStage(resource, query: query, state: state)
 
     return (instruction, state)
   }
@@ -700,15 +715,25 @@ struct HistoricalWindowMode: SyncMode {
     true
   }
 
-  func plan(_ resource: RemappedVitalResource, syncID: inout SyncProgress.SyncID) async throws -> SyncPlan {
+  func plan(_ resource: RemappedVitalResource, syncID: inout SyncProgress.SyncID) async throws -> SyncPlan? {
     syncID = SyncProgress.SyncID(
       resource: resource.wrapped,
       tags: syncID.tags.union([.historicalStage]),
       start: backfill.logStart
     )
 
+    let state = try await client.getLocalSyncState(syncID: syncID)
+
     // Register the full historical stage before reading an individual window.
-    let (_, state) = try await RollingSyncMode(client: client).computeSyncInstruction(resource, syncID: syncID)
+    if
+      !client.storage.historicalStageDone(for: resource),
+      resource.wrapped != .profile
+    {
+      let historicalStart = state.historicalStartDate(for: resource.wrapped)
+      let query = historicalStart ..< state.historicalEndDate
+      try await client.beginHistoricalStage(resource, query: query, state: state)
+    }
+
     let upload = UploadPolicy(
       stage: .historical(start: backfill.historyStart, end: backfill.historyEnd),
       timeZone: TimeZone(identifier: backfill.timeZone),
@@ -727,7 +752,6 @@ struct HistoricalWindowMode: SyncMode {
       state: state,
       anchors: client.storage.historicalStorage(for: resource, backfill: backfill),
       upload: upload,
-      isEmptyDailyRange: false,
       commit: { try checkpoint(resource) }
     )
   }
