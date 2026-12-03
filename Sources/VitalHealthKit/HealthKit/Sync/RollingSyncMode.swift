@@ -3,6 +3,7 @@ import Foundation
 
 struct RollingSyncMode: SyncMode {
   let client: VitalHealthKitClient
+  let lane = SyncLane.rolling
 
   func syncID(for resource: RemappedVitalResource, tags: Set<SyncContextTag>) -> SyncProgress.SyncID {
     SyncProgress.SyncID(resource: resource.wrapped, tags: tags)
@@ -39,7 +40,10 @@ struct RollingSyncMode: SyncMode {
       anchors: client.storage,
       upload: upload,
       commit: {
-        client.storage.markHistoricalStageDone(for: resource)
+        if !state.sampleQueryHistory {
+          client.storage.markHistoricalStageDone(for: resource)
+        }
+
         return true
       }
     )
@@ -55,27 +59,18 @@ struct RollingSyncMode: SyncMode {
     let currentEnd = state.ingestionEnd ?? Date()
     let historicalStart = state.historicalStartDate(for: resource.wrapped)
 
-    if hasCompletedHistoricalStage {
-      let dailyStart: Date
-      if state.sampleQueryHistory {
-        let overlapStart = Date.dateAgo(state.historicalStageAnchor, days: 7)
-        dailyStart = min(currentEnd, max(historicalStart, overlapStart))
-      } else {
-        dailyStart = historicalStart
-      }
-
+    if state.sampleQueryHistory {
+      let overlapStart = Date.dateAgo(state.historicalStageAnchor, days: 7)
+      let dailyStart = min(currentEnd, max(historicalStart, overlapStart))
       let instruction = SyncInstruction(stage: .daily, query: dailyStart ..< currentEnd)
       return (instruction, state)
     }
 
-    let historicalEnd: Date
-    if state.sampleQueryHistory {
-      historicalEnd = state.historicalEndDate
-    } else {
-      historicalEnd = currentEnd
+    let query = historicalStart ..< currentEnd
+    if hasCompletedHistoricalStage {
+      return (SyncInstruction(stage: .daily, query: query), state)
     }
 
-    let query = historicalStart ..< historicalEnd
     let instruction = SyncInstruction(stage: .historical, query: query)
     try await client.beginHistoricalStage(resource, query: query, state: state)
 

@@ -1,7 +1,33 @@
 import Foundation
 @_spi(VitalSDKInternals) import VitalCore
 
+enum SyncLane: String, Codable, Hashable, Sendable {
+  case rolling
+  case history
+}
+
+struct SyncSerializerKey: Hashable {
+  let resource: RemappedVitalResource
+  let lane: SyncLane
+}
+
+enum SyncRunOutcome {
+  case completed
+  case failed(Error)
+  case skipped
+
+  var isCompleted: Bool {
+    if case .completed = self {
+      return true
+    }
+
+    return false
+  }
+}
+
 protocol SyncMode {
+  var lane: SyncLane { get }
+
   func syncID(for resource: RemappedVitalResource, tags: Set<SyncContextTag>) -> SyncProgress.SyncID
   func admit(_ resource: RemappedVitalResource, _ tags: Set<SyncContextTag>) async throws -> Bool
   func plan(_ resource: RemappedVitalResource, syncID: SyncProgress.SyncID) async throws -> SyncPlan?

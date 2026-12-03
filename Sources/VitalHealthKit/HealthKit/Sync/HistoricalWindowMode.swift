@@ -5,6 +5,7 @@ struct HistoricalWindowMode: SyncMode {
   let client: VitalHealthKitClient
   let backfill: HistoricalBackfill
   let reportsProgress: Bool
+  let lane = SyncLane.history
 
   func syncID(for resource: RemappedVitalResource, tags: Set<SyncContextTag>) -> SyncProgress.SyncID {
     SyncProgress.SyncID(
@@ -71,13 +72,18 @@ struct HistoricalWindowMode: SyncMode {
     }
   }
 
-  private func checkpoint(_ resource: RemappedVitalResource) throws -> Bool {
+  @discardableResult
+  func checkpoint(_ resource: RemappedVitalResource) throws -> Bool {
     let storage = client.storage
-    guard try storage.historicalBackfill(for: resource)?.generation == backfill.generation else {
+    guard
+      var window = try storage.historicalBackfill(for: resource),
+      window.generation == backfill.generation,
+      window.windowEnd == backfill.windowEnd,
+      !window.completed
+    else {
       throw CancellationError()
     }
 
-    var window = backfill
     window.advance()
     try storage.setHistoricalBackfill(window, for: resource)
     storage.clearHistoricalCursors(for: resource)

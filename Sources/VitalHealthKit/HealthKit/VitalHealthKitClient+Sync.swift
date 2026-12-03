@@ -3,33 +3,16 @@ import Combine
 import os.log
 @_spi(VitalSDKInternals) import VitalCore
 
+private let workoutStreamDrain = ParkingLot().semaphore
+
 extension VitalHealthKitClient {
   func sync(_ remappedResource: RemappedVitalResource, _ tags: Set<SyncContextTag>) async {
     let progressStore = SyncProgressStore.shared
     let resource = remappedResource.wrapped
-    var syncID = SyncProgress.SyncID(resource: resource, tags: tags)
+    let syncID = SyncProgress.SyncID(resource: resource, tags: tags)
 
     guard canStartSync(resource) else {
       return
-    }
-
-    if history.claims(remappedResource) {
-      do {
-        if let backfill = try storage.historicalBackfill(for: remappedResource) {
-          syncID = SyncProgress.SyncID(
-            resource: resource,
-            tags: tags.union([.historicalStage]),
-            start: backfill.logStart
-          )
-        }
-
-        if try await history.nudge(tags, handOff: dailyHandOff) {
-          return
-        }
-      } catch {
-        progressStore.recordError(syncID, error, context: "Historical windows")
-        return
-      }
     }
 
     await perform(
@@ -39,27 +22,45 @@ extension VitalHealthKitClient {
       syncID: syncID,
       progressStore: progressStore
     )
+
+    guard
+      !Task.isCancelled,
+      history.claims(remappedResource)
+    else {
+      return
+    }
+
+    var historicalSyncID = SyncProgress.SyncID(resource: resource, tags: tags)
+    do {
+      if let backfill = try storage.historicalBackfill(for: remappedResource) {
+        historicalSyncID = SyncProgress.SyncID(
+          resource: resource,
+          tags: tags.union([.historicalStage]),
+          start: backfill.logStart
+        )
+      }
+
+      try await history.nudge(tags)
+    } catch {
+      progressStore.recordError(historicalSyncID, error, context: "Historical windows")
+    }
   }
 
-  /// Runs rolling sync for a resource handed off by the history scheduler.
-  func dailyHandOff(_ resource: RemappedVitalResource, _ tags: Set<SyncContextTag>) async {
-    await run(resource, tags, mode: RollingSyncMode(client: self))
-  }
-
+  @discardableResult
   func run<Mode: SyncMode>(
     _ remappedResource: RemappedVitalResource,
     _ tags: Set<SyncContextTag>,
     mode: Mode
-  ) async {
+  ) async -> SyncRunOutcome {
     let progressStore = SyncProgressStore.shared
     let resource = remappedResource.wrapped
     let syncID = mode.syncID(for: remappedResource, tags: tags)
 
     guard canStartSync(resource) else {
-      return
+      return .skipped
     }
 
-    await perform(remappedResource, tags, mode: mode, syncID: syncID, progressStore: progressStore)
+    return await perform(remappedResource, tags, mode: mode, syncID: syncID, progressStore: progressStore)
   }
 
   private func canStartSync(_ resource: VitalResource) -> Bool {
@@ -79,30 +80,31 @@ extension VitalHealthKitClient {
   }
 
   // Both sync and run build the sync ID and check for cancellation and pause before calling perform.
+  @discardableResult
   private func perform<Mode: SyncMode>(
     _ remappedResource: RemappedVitalResource,
     _ tags: Set<SyncContextTag>,
     mode: Mode,
     syncID initialSyncID: SyncProgress.SyncID,
     progressStore: SyncProgressStore
-  ) async {
+  ) async -> SyncRunOutcome {
     let progressReporter = SyncProgressReporter.shared
     let resource = remappedResource.wrapped
     let description = resource.logDescription
     var syncID = initialSyncID
 
+    let serializerKey = SyncSerializerKey(resource: remappedResource, lane: mode.lane)
     let parkingLot = self.syncSerializerLock.withLock {
-      if let parkingLot = self.syncSerializer[remappedResource] {
+      if let parkingLot = self.syncSerializer[serializerKey] {
         return parkingLot
       }
 
       let newLot = ParkingLot()
-      self.syncSerializer[remappedResource] = newLot
+      self.syncSerializer[serializerKey] = newLot
       return newLot
     }
 
-    // Use ParkingLot to ensure that — for each `RemappedVitalResource` — there can only be one
-    // `sync()` call actually carrying out the sync work.
+    // Only one sync per resource and lane can run at a time.
     //
     // All other subsequent callers would just wait in the ParkingLot until the sync work is done.
     //
@@ -116,7 +118,7 @@ extension VitalHealthKitClient {
       try? await parkingLot.parkIfNeeded()
 
       VitalLogger.healthKit.info("[\(description)] -1 parked; \(tags)", source: "Sync")
-      return
+      return .skipped
     }
     var holdsParkingLot = true
     defer {
@@ -133,25 +135,29 @@ extension VitalHealthKitClient {
       canProceed = try await mode.admit(remappedResource, tags)
     } catch let error {
       progressStore.recordError(syncID, error, context: "prioritizeSync")
-      return
+      if error is CancellationError {
+        return .skipped
+      }
+
+      return .failed(error)
     }
 
     guard canProceed else {
       VitalLogger.healthKit.info("[\(description)] skipped (sync deprioritized)", source: "Sync")
       progressStore.recordSync(syncID, .deprioritized)
-      return
+      return .skipped
     }
 
     guard Task.isCancelled == false else {
       VitalLogger.healthKit.info("[\(description)] skipped (cancelled)", source: "Sync")
-      return
+      return .skipped
     }
 
     VitalLogger.healthKit.info("[\(description)] begin \(tags)", source: "Sync")
 
     guard let configuration = configuration.value else {
       VitalLogger.healthKit.info("[\(description)] configuration unavailable", source: "Sync")
-      return
+      return .skipped
     }
 
     // Make sure the entry in UserHistoryStore for today is up to date.
@@ -177,13 +183,17 @@ extension VitalHealthKitClient {
     } catch let error {
       progressStore.recordError(syncID, error, context: "[\(description)] sync instruction")
       await syncEnded(success: false)
-      return
+      if error is CancellationError {
+        return .skipped
+      }
+
+      return .failed(error)
     }
 
     guard Task.isCancelled == false else {
       progressStore.recordSync(syncID, .cancelled)
       await syncEnded(success: false)
-      return
+      return .skipped
     }
 
     progressStore.recordSync(syncID, .started)
@@ -194,7 +204,7 @@ extension VitalHealthKitClient {
       progressStore.recordSync(syncID, .noData)
       _status.send(.nothingToSync(resource))
       await syncEnded(success: true)
-      return
+      return .completed
     }
 
     let instruction = plan.instruction
@@ -226,7 +236,8 @@ extension VitalHealthKitClient {
         workoutHeartRate: state.params.workoutHeartRate,
         workoutStreamConcurrency: state.params.workoutStreamConcurrency,
         sleepContextBounds: plan.sleepContextBounds,
-        timeZone: upload.timeZone
+        timeZone: upload.timeZone,
+        workoutStreamLane: mode.lane
       )
       let anchors = AnchorStorageOverlay(wrapped: plan.anchors, uncommittedAnchors: uncommittedAnchors)
       let (data, updatedAnchors) = try await store.readResource(remappedResource, instruction, anchors, readOptions)
@@ -282,10 +293,10 @@ extension VitalHealthKitClient {
       if didPost {
         switch data {
         case let .summary(.workout(patch)) where resource == .workout && state.params.workoutStream:
-          await WorkoutStreamWorklistStore.shared.enqueue(patch.workouts)
+          await workoutStreamWorklist.enqueue(patch.workouts, lane: mode.lane)
 
         case let .summary(.workoutStream(patch)) where resource == .workoutStream:
-          await WorkoutStreamWorklistStore.shared.complete(patch.workouts.map(\.id))
+          await workoutStreamWorklist.complete(patch.workouts.map(\.id), lane: mode.lane)
 
         default:
           break
@@ -314,13 +325,25 @@ extension VitalHealthKitClient {
     //                      .read -> .upload
     //                                 (fin)
 
+    // Both workout stream lanes reconcile the same staging root.
+    let usesSharedWorklist = resource == .workoutStream && state.sampleQueryHistory
+    if usesSharedWorklist {
+      do {
+        try await workoutStreamDrain.acquire()
+      } catch {
+        progressStore.recordSync(syncID, .cancelled)
+        await syncEnded(success: false)
+        return .skipped
+      }
+    }
+
     let (pipeline, pipelineScheduler) = AsyncStream<PipelineStage>.makeStream()
     pipelineScheduler.yield(.read())
 
     let uploadSemaphore = ParkingLot().semaphore
     let uploadFailed = ProtectedBox(value: false)
 
-    let success = await withTaskGroup(of: Void.self, returning: Bool.self) { group in
+    let outcome = await withTaskGroup(of: Void.self, returning: SyncRunOutcome.self) { group in
       defer {
         if upload.failFast {
           group.cancelAll()
@@ -367,7 +390,8 @@ extension VitalHealthKitClient {
               if upload.failFast {
                 try Task.checkCancellation()
                 if await uploadFailed.get() {
-                  throw CancellationError()
+                  // The upload that failed reports its error to the pipeline.
+                  return
                 }
               }
 
@@ -416,16 +440,16 @@ extension VitalHealthKitClient {
         case .cancelled:
           progressStore.recordSync(syncID, .cancelled)
           VitalLogger.healthKit.info("[\(description)] cancelled", source: "Sync")
-          return false
+          return .skipped
 
         case .timedOut:
           progressStore.recordSync(syncID, .timedOut)
           VitalLogger.healthKit.info("[\(description)] timedOut", source: "Sync")
-          return false
+          return .failed(TimeoutError())
 
         case let .error(error):
           progressStore.recordError(syncID, error, context: "ReadAndUpload")
-          return false
+          return .failed(error)
 
         case .success:
           do {
@@ -434,18 +458,26 @@ extension VitalHealthKitClient {
             }
           } catch {
             progressStore.recordError(syncID, error, context: "Historical checkpoint")
-            return false
+            if error is CancellationError {
+              return .skipped
+            }
+
+            return .failed(error)
           }
 
           VitalLogger.healthKit.info("[\(description)] completed", source: "Sync")
-          return true
+          return .completed
         }
       }
 
-      return false
+      return .skipped
     }
 
-    await syncEnded(success: success)
+    if usesSharedWorklist {
+      workoutStreamDrain.release()
+    }
+
+    await syncEnded(success: outcome.isCompleted)
 
     // The resource sync is complete. Release its serializer before any follow-up work so
     // a new delivery can read newly arrived samples while workout stream drains.
@@ -454,12 +486,13 @@ extension VitalHealthKitClient {
 
     guard
       Task.isCancelled == false,
-      success
+      outcome.isCompleted
     else {
-      return
+      return outcome
     }
 
     await mode.didEndSuccessfulSync(remappedResource, tags, state: state, configuration: configuration)
+    return outcome
   }
 
   func beginHistoricalStage(
@@ -484,6 +517,13 @@ extension VitalHealthKitClient {
     if storage.historicalStageDone(for: remappedResource) {
       // Prioritization only affects historical stage.
       // If the resource is done with historical stage, it should not be subject to prioritization.
+      return true
+    }
+
+    // Fresh automatic connections opt in to windowed history when their state is loaded.
+    let usesWindowedHistory = storage.getLocalSyncState()?.sampleQueryHistory
+      ?? (configuration.value?.mode.isAutomatic == true)
+    if usesWindowedHistory {
       return true
     }
 
@@ -521,7 +561,7 @@ extension VitalHealthKitClient {
       return
     }
 
-    guard await WorkoutStreamWorklistStore.shared.snapshot().isEmpty == false else {
+    guard await workoutStreamWorklist.snapshot(lane: .rolling).isEmpty == false else {
       return
     }
 

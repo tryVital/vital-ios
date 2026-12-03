@@ -12,6 +12,7 @@ struct HistoricalBackfill: Codable {
   let logStart: Date
   var windowEnd: Date
   var completed = false
+  var failedAttempts = 0
 
   var calendar: Calendar {
     var calendar = Calendar(identifier: .gregorian)
@@ -77,6 +78,7 @@ struct HistoricalBackfill: Codable {
   }
 
   mutating func advance() {
+    failedAttempts = 0
     if isFinal {
       completed = true
     } else {
@@ -104,5 +106,21 @@ struct HistoricalBackfill: Codable {
       endDate: formatter.string(from: windowEnd),
       isLastBatch: isLastBatch && reportsProgress
     )
+  }
+}
+
+extension HistoricalBackfill {
+  init(from decoder: Decoder) throws {
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    generation = try container.decode(UUID.self, forKey: .generation)
+    historyStart = try container.decode(Date.self, forKey: .historyStart)
+    historyEnd = try container.decode(Date.self, forKey: .historyEnd)
+    recentStart = try container.decode(Date.self, forKey: .recentStart)
+    timeZone = try container.decode(String.self, forKey: .timeZone)
+    permissions = try container.decode([String].self, forKey: .permissions)
+    logStart = try container.decode(Date.self, forKey: .logStart)
+    windowEnd = try container.decode(Date.self, forKey: .windowEnd)
+    completed = try container.decode(Bool.self, forKey: .completed)
+    failedAttempts = try container.decodeIfPresent(Int.self, forKey: .failedAttempts) ?? 0
   }
 }

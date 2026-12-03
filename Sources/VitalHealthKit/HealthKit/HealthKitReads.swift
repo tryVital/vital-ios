@@ -1493,7 +1493,9 @@ func handleWorkoutStream(
     return (nil, [])
   }
 
-  let queue = await WorkoutStreamWorklistStore.shared.snapshot()
+  let worklist = WorkoutStreamWorklistStore.shared
+  let lane = options.workoutStreamLane
+  let queue = await worklist.snapshot(lane: lane)
   guard queue.isEmpty == false else {
     return (nil, [])
   }
@@ -1508,6 +1510,7 @@ func handleWorkoutStream(
   await stagingStore.reconcile(anchorStorage: vitalStorage)
   let session = try await stagingStore.prepareWorklistSession(
     queue: queue,
+    lane: lane,
     componentPlanFingerprint: planFingerprint
   )
 
@@ -1555,7 +1558,7 @@ func handleWorkoutStream(
     }
   }
 
-  await WorkoutStreamWorklistStore.shared.remove(completedWithoutUpload)
+  await worklist.remove(completedWithoutUpload, lane: lane)
 
   guard attachments.isEmpty == false else {
     await stagingStore.deleteSession(session)
@@ -1563,7 +1566,7 @@ func handleWorkoutStream(
   }
 
   let attachmentIDs = Set(attachments.map(\.id))
-  let remainingQueue = await WorkoutStreamWorklistStore.shared.snapshot()
+  let remainingQueue = await worklist.snapshot(lane: lane)
   let hasMore = remainingQueue.contains { attachmentIDs.contains($0.id) == false }
 
   let anchor = StoredAnchor(

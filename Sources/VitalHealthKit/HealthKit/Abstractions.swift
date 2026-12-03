@@ -19,6 +19,7 @@ struct ReadOptions {
   var workoutStream: Bool
   var workoutHeartRate: Bool
   var workoutStreamConcurrency: Int
+  var workoutStreamLane: SyncLane
 
   internal init(
     perDeviceActivityTS: Bool = false,
@@ -28,7 +29,8 @@ struct ReadOptions {
     workoutHeartRate: Bool = UserSDKHealthKitParams.default.workoutHeartRate,
     workoutStreamConcurrency: Int = UserSDKHealthKitParams.default.workoutStreamConcurrency,
     sleepContextBounds: Range<Date>? = nil,
-    timeZone: TimeZone? = nil
+    timeZone: TimeZone? = nil,
+    workoutStreamLane: SyncLane = .rolling
   ) {
     self.sleepContextBounds = sleepContextBounds
     self.timeZone = timeZone
@@ -38,6 +40,7 @@ struct ReadOptions {
     self.workoutStream = workoutStream
     self.workoutHeartRate = workoutHeartRate
     self.workoutStreamConcurrency = workoutStreamConcurrency
+    self.workoutStreamLane = workoutStreamLane
   }
 }
 

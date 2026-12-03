@@ -204,35 +204,39 @@ final class SyncProgressStore {
       let now = Date()
 
       let latestSync = $0.syncs.last
-      let appendsToLatestSync = (
-        // Shares the same start timestamp
+      let existingIndex: Int?
+      if
         latestSync?.start == id.start
+          || (status == .deprioritized && latestSync?.lastStatus == .deprioritized)
+      {
+        existingIndex = $0.syncs.count - 1
+      } else {
+        // Rolling and historical syncs can report progress for the same resource concurrently.
+        existingIndex = $0.syncs.lastIndex { $0.start == id.start }
+      }
 
-        // OR last status is deprioritized
-        || status == .deprioritized && latestSync?.lastStatus == .deprioritized
-      )
-
-      if appendsToLatestSync {
-        let index = $0.syncs.count - 1
-        $0.syncs[index].append(status, at: now, errorDetails: errorDetails)
-        $0.syncs[index].tags.formUnion(augmentedTags)
-        $0.syncs[index].dataCount += dataCount
+      if let existingIndex {
+        var sync = $0.syncs.remove(at: existingIndex)
+        sync.append(status, at: now, errorDetails: errorDetails)
+        sync.tags.formUnion(augmentedTags)
+        sync.dataCount += dataCount
 
         switch status {
         case .completed, .error, .cancelled, .noData:
-          $0.syncs[index].end = now
+          sync.end = now
 
         case .started:
-          $0.syncs[index].end = nil
+          sync.end = nil
 
         case .deprioritized:
           // Drop any deprioritized events beyond the first 10
-          $0.syncs[index].pruneDeprioritizedStatus(afterFirst: 10)
+          sync.pruneDeprioritizedStatus(afterFirst: 10)
 
         default:
           break
         }
 
+        $0.syncs.append(sync)
       } else {
         if $0.syncs.count > 50 {
           $0.syncs.removeFirst()

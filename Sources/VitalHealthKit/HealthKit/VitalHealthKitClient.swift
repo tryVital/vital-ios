@@ -81,6 +81,7 @@ public enum PermissionOutcome: Equatable, Sendable {
   private static var client: VitalHealthKitClient?
 
   let storage: VitalHealthKitStorage
+  let workoutStreamWorklist: WorkoutStreamWorklistStore
 
   let store: VitalHealthKitStore
   private let secureStorage: VitalSecureStorage
@@ -99,7 +100,7 @@ public enum PermissionOutcome: Equatable, Sendable {
 
   private(set) lazy var history = HistoricalBackfillCoordinator(client: self)
   let syncSerializerLock = NSLock()
-  var syncSerializer: [RemappedVitalResource: ParkingLot] = [:]
+  var syncSerializer: [SyncSerializerKey: ParkingLot] = [:]
 
   var scope = SupervisorScope()
 
@@ -119,10 +120,12 @@ public enum PermissionOutcome: Equatable, Sendable {
     store: VitalHealthKitStore = .live,
     storage: VitalHealthKitStorage = .init(storage: .live),
     secureStorage: VitalSecureStorage = .init(keychain: .live),
-    vitalClient: VitalClientProtocol = .live
+    vitalClient: VitalClientProtocol = .live,
+    workoutStreamWorklist: WorkoutStreamWorklistStore = .shared
   ) {
     self.store = store
     self.storage = storage
+    self.workoutStreamWorklist = workoutStreamWorklist
     self.secureStorage = secureStorage
     self.vitalClient = vitalClient
     self.configuration = configuration
@@ -150,7 +153,7 @@ public enum PermissionOutcome: Equatable, Sendable {
 
     AppStateTracker.shared.register { state in
       Task { @MainActor in
-        client.history.appStateDidChange(handOff: client.dailyHandOff)
+        client.history.appStateDidChange()
       }
 
       switch state.status {
@@ -649,7 +652,7 @@ extension VitalHealthKitClient {
             await self.sync(resource, [.maintenanceTask])
           }
 
-          let hasPendingWorkoutStreamWork = await WorkoutStreamWorklistStore.shared
+          let hasPendingWorkoutStreamWork = await self.workoutStreamWorklist
             .snapshot()
             .isEmpty == false
           let rescueWorkoutStream = activeResources.contains(workoutStream)

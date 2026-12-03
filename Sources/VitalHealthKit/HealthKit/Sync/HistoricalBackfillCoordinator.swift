@@ -3,8 +3,6 @@ import HealthKit
 import os.log
 @_spi(VitalSDKInternals) import VitalCore
 
-typealias HistoryHandOff = (RemappedVitalResource, Set<SyncContextTag>) async -> Void
-
 final class HistoricalBackfillCoordinator {
   unowned let client: VitalHealthKitClient
 
@@ -30,31 +28,28 @@ final class HistoricalBackfillCoordinator {
     return true
   }
 
-  /// Refreshes state and returns false when the caller should use rolling sync.
-  /// Otherwise, starts foreground history or runs windows inline and may advance several resources.
-  /// An existing foreground worker keeps its hand-off because the client always supplies the same function.
-  func nudge(_ tags: Set<SyncContextTag>, handOff: @escaping HistoryHandOff) async throws -> Bool {
+  /// Refreshes state and starts foreground history or runs windows inline for enabled resources.
+  func nudge(_ tags: Set<SyncContextTag>) async throws {
     let state = try await client.getLocalSyncState()
     guard state.sampleQueryHistory else {
-      return false
+      return
     }
 
-    if await resumeForegroundHistoricalSync(tags, handOff: handOff) {
-      return true
+    if await resumeForegroundHistoricalSync(tags) {
+      return
     }
 
-    try await syncHistoricalWindows(tags, handOff: handOff)
-    return true
+    try await syncHistoricalWindows(tags)
   }
 
   /// Starts foreground history or updates the deadline for an existing worker after an app state change.
   @MainActor
-  func appStateDidChange(handOff: @escaping HistoryHandOff) {
+  func appStateDidChange() {
     switch AppStateTracker.shared.state.status {
     case .foreground:
       historicalBackgroundDeadline?.cancel()
       historicalBackgroundDeadline = nil
-      resumeForegroundHistoricalSync([.foreground], handOff: handOff)
+      resumeForegroundHistoricalSync([.foreground])
 
     case .background:
       guard
@@ -102,10 +97,7 @@ final class HistoricalBackfillCoordinator {
   /// Starts foreground history independently of short-lived HealthKit deliveries.
   @MainActor
   @discardableResult
-  func resumeForegroundHistoricalSync(
-    _ tags: Set<SyncContextTag>,
-    handOff: @escaping HistoryHandOff
-  ) -> Bool {
+  func resumeForegroundHistoricalSync(_ tags: Set<SyncContextTag>) -> Bool {
     let client = self.client
     guard
       AppStateTracker.shared.state.status == .foreground,
@@ -128,8 +120,7 @@ final class HistoricalBackfillCoordinator {
         self.finishForegroundHistoricalSync(
           task,
           cancelled: Task.isCancelled || wasCancelled,
-          tags: tags,
-          handOff: handOff
+          tags: tags
         )
       }
 
@@ -147,7 +138,7 @@ final class HistoricalBackfillCoordinator {
           defer { wasCancelled = Task.isCancelled }
 
           do {
-            try await self.syncHistoricalWindows(tags, handOff: handOff)
+            try await self.syncHistoricalWindows(tags)
           } catch is CancellationError {
             VitalLogger.healthKit.info("cancelled", source: "ForegroundHistory")
           } catch {
@@ -159,7 +150,7 @@ final class HistoricalBackfillCoordinator {
       }
     } onCancel: {
       Task { @MainActor in
-        client.history.finishForegroundHistoricalSync(task, cancelled: true, tags: tags, handOff: handOff)
+        client.history.finishForegroundHistoricalSync(task, cancelled: true, tags: tags)
       }
     }
 
@@ -171,8 +162,7 @@ final class HistoricalBackfillCoordinator {
   private func finishForegroundHistoricalSync(
     _ task: TaskHandle?,
     cancelled: Bool,
-    tags: Set<SyncContextTag>,
-    handOff: @escaping HistoryHandOff
+    tags: Set<SyncContextTag>
   ) {
     guard
       let task,
@@ -185,17 +175,14 @@ final class HistoricalBackfillCoordinator {
 
     // A foreground transition can arrive before a cancelled worker finishes unwinding.
     if cancelled {
-      resumeForegroundHistoricalSync(tags, handOff: handOff)
+      resumeForegroundHistoricalSync(tags)
     }
   }
 
   /// One scheduler owns all historical windows so older reads cannot overtake
   /// another resource's recent window or its dependent workout streams.
   @discardableResult
-  func syncHistoricalWindows(
-    _ tags: Set<SyncContextTag>,
-    handOff: HistoryHandOff
-  ) async throws -> Bool {
+  func syncHistoricalWindows(_ tags: Set<SyncContextTag>) async throws -> Bool {
     let client = self.client
     let storage = client.storage
 
@@ -203,12 +190,7 @@ final class HistoricalBackfillCoordinator {
       try await historicalSerializer.parkIfNeeded()
     }
 
-    var holdsSerializer = true
-    defer {
-      if holdsSerializer {
-        _ = historicalSerializer.tryTo(.disable)
-      }
-    }
+    defer { _ = historicalSerializer.tryTo(.disable) }
 
     var failed = Set<RemappedVitalResource>()
     func excludeFailedResource(_ resource: RemappedVitalResource) {
@@ -301,21 +283,6 @@ final class HistoricalBackfillCoordinator {
       }
 
       guard let (resource, before) = pending.sorted(by: historicalWindowPrecedes).first else {
-        // Release before ordinary sync because workout uploads can start stream sync.
-        _ = historicalSerializer.tryTo(.disable)
-        holdsSerializer = false
-
-        for resource in resources {
-          guard
-            !failed.contains(resource),
-            storage.historicalStageDone(for: resource)
-          else {
-            continue
-          }
-
-          await handOff(resource, tags)
-        }
-
         return failed.isEmpty
       }
 
@@ -323,16 +290,59 @@ final class HistoricalBackfillCoordinator {
         && state.params.workoutStream
         && resources.contains(VitalHealthKitStore.remapResource(.workoutStream))
       let mode = HistoricalWindowMode(client: client, backfill: before, reportsProgress: !waitsForStreams)
-      await client.run(resource, tags, mode: mode)
+      let outcome = await client.run(resource, tags, mode: mode)
 
-      guard
-        let after = try storage.historicalBackfill(for: resource),
+      let after = try storage.historicalBackfill(for: resource)
+      if
+        let after,
+        after.generation == before.generation,
         after.completed || after.windowEnd != before.windowEnd
-      else {
-        excludeFailedResource(resource)
+      {
         continue
       }
+
+      excludeFailedResource(resource)
+      guard
+        !Task.isCancelled,
+        case let .failed(error) = outcome,
+        isPermanentWindowFailure(error),
+        var window = after,
+        window.generation == before.generation
+      else {
+        continue
+      }
+
+      window.failedAttempts += 1
+      if window.failedAttempts < 3 {
+        try storage.setHistoricalBackfill(window, for: resource)
+      } else {
+        let syncID = mode.syncID(for: resource, tags: tags)
+        let context = "Skipping historical window \(window.query) after three permanent failures"
+        let progressStore = SyncProgressStore.shared
+        progressStore.recordError(syncID, error, context: context)
+        progressStore.flush()
+        try mode.checkpoint(resource)
+      }
     }
+  }
+
+  /// Only failures that are unlikely to resolve on retry count toward abandoning a window.
+  private func isPermanentWindowFailure(_ error: Error) -> Bool {
+    if error is CancellationError || error is URLError || error is TimeoutError {
+      return false
+    }
+
+    if let error = error as? HKError, error.code == .errorDatabaseInaccessible {
+      return false
+    }
+
+    // VitalCore's HTTP response validators expose the status as NetworkError.
+    if let error = error as? NetworkError {
+      let status = error.statusCode
+      return status != 429 && !(500..<600).contains(status)
+    }
+
+    return true
   }
 
   private func isHistoricalResource(_ resource: RemappedVitalResource, state: LocalSyncState) -> Bool {
