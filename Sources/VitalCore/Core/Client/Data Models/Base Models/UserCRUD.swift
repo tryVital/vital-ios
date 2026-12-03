@@ -171,3 +171,12 @@ public struct UserSDKHistoricalStageBeginBody: Encodable {
     self.supportsHistoricalProgress = supportsHistoricalProgress
   }
 }
+
+struct UserSDKHistoricalStageBeginResponse: Decodable {
+  let historicalPullID: UUID?
+
+  enum CodingKeys: String, CodingKey {
+    // The API decoder converts historical_pull_id into historicalPullId.
+    case historicalPullID = "historicalPullId"
+  }
+}

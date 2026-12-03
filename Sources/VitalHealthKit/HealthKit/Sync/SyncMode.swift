@@ -68,6 +68,7 @@ struct UploadPolicy {
   let timeZone: TimeZone?
   let emptyPayload: ProcessedResourceData?
   let failFast: Bool
+  let historicalPullID: UUID?
   let isFinal: (_ hasMore: Bool) -> Bool
   let prioritizedWindow: (_ hasMore: Bool) -> SDKPrioritizedWindow?
 }

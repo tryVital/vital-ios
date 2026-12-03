@@ -503,17 +503,18 @@ struct VitalClientProtocol {
     _ provider: Provider.Slug,
     _ timeZone: TimeZone,
     _ isFinalChunk: Bool,
-    _ prioritizedWindow: SDKPrioritizedWindow?
+    _ prioritizedWindow: SDKPrioritizedWindow?,
+    _ historicalPullID: UUID?
   ) async throws -> Void
   var checkConnectedSource: (Provider.Slug, [String]?) async throws -> Void
   var sdkStateSync: (UserSDKSyncStateBody) async throws -> UserSDKSyncStateResponse
-  var sdkStartHistoricalStage: (UserSDKHistoricalStageBeginBody) async throws -> Void
+  var sdkStartHistoricalStage: (UserSDKHistoricalStageBeginBody) async throws -> UUID?
   var deregisterProvider: (Provider.Slug) async throws -> Void
 }
 
 extension VitalClientProtocol {
   static var live: VitalClientProtocol {
-    .init { data, stage, provider, timeZone, isFinalChunk, prioritizedWindow in
+    .init { data, stage, provider, timeZone, isFinalChunk, prioritizedWindow, historicalPullID in
       switch data {
         case let .summary(summaryData):
           try await VitalClient.shared.summary.post(
@@ -522,7 +523,8 @@ extension VitalClientProtocol {
             provider: provider,
             timeZone: timeZone,
             isFinalChunk: isFinalChunk,
-            prioritizedWindow: prioritizedWindow
+            prioritizedWindow: prioritizedWindow,
+            historicalPullID: historicalPullID
           )
         case let .timeSeries(timeSeriesData):
           try await VitalClient.shared.timeSeries.post(
@@ -531,7 +533,8 @@ extension VitalClientProtocol {
             provider: provider,
             timeZone: timeZone,
             isFinalChunk: isFinalChunk,
-            prioritizedWindow: prioritizedWindow
+            prioritizedWindow: prioritizedWindow,
+            historicalPullID: historicalPullID
           )
       }
     } checkConnectedSource: { provider, grantedPermissions in
@@ -546,14 +549,14 @@ extension VitalClientProtocol {
   }
   
   static var debug: VitalClientProtocol {
-    .init { _,_,_,_,_,_ in
+    .init { _, _, _, _, _, _, _ in
       return ()
     } checkConnectedSource: { _, _ in
       return
     } sdkStateSync: { _ in
       fatalError()
     } sdkStartHistoricalStage: { _ in
-      fatalError()
+      return nil
     } deregisterProvider: { _ in
       fatalError()
     }

@@ -1,3 +1,5 @@
+import Foundation
+
 public extension VitalClient {
   class User {
     let client: VitalClient
@@ -51,14 +53,15 @@ public extension VitalClient.User {
   }
 
   @_spi(VitalSDKInternals)
-  func sdkStartHistoricalStage(body: UserSDKHistoricalStageBeginBody) async throws {
+  func sdkStartHistoricalStage(body: UserSDKHistoricalStageBeginBody) async throws -> UUID? {
     let userId = try await self.client.getUserId()
     let configuration = await self.client.configuration.get()
 
     let path = "/\(configuration.apiVersion)/\(path)/\(userId)/sdk_start_historical_stage/apple_health_kit"
-    let request: Request<Void> = .init(path: path, method: .post, body: body)
-
-    try await configuration.apiClient.send(request)
+    // Older backends return null or an empty body, both supported by the optional response.
+    let request: Request<UserSDKHistoricalStageBeginResponse?> = .init(path: path, method: .post, body: body)
+    let response = try await configuration.apiClient.send(request)
+    return response.value?.historicalPullID
   }
 
   @_spi(VitalSDKInternals)

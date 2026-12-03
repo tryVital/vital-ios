@@ -30,6 +30,7 @@ struct RollingSyncMode: SyncMode {
       timeZone: nil,
       emptyPayload: nil,
       failFast: false,
+      historicalPullID: nil,
       isFinal: { hasMore in !hasMore },
       prioritizedWindow: { _ in nil }
     )
@@ -72,7 +73,7 @@ struct RollingSyncMode: SyncMode {
     }
 
     let instruction = SyncInstruction(stage: .historical, query: query)
-    try await client.beginHistoricalStage(resource, query: query, state: state)
+    _ = try await client.beginHistoricalStage(resource, query: query, state: state)
 
     return (instruction, state)
   }

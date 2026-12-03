@@ -13,6 +13,8 @@ struct HistoricalBackfill: Codable {
   var windowEnd: Date
   var completed = false
   var failedAttempts = 0
+  var isRegistered = false
+  var pullID: UUID? = nil
 
   var calendar: Calendar {
     var calendar = Calendar(identifier: .gregorian)
@@ -123,5 +125,7 @@ extension HistoricalBackfill {
     windowEnd = try container.decode(Date.self, forKey: .windowEnd)
     completed = try container.decode(Bool.self, forKey: .completed)
     failedAttempts = try container.decodeIfPresent(Int.self, forKey: .failedAttempts) ?? 0
+    isRegistered = try container.decodeIfPresent(Bool.self, forKey: .isRegistered) ?? false
+    pullID = try container.decodeIfPresent(UUID.self, forKey: .pullID)
   }
 }

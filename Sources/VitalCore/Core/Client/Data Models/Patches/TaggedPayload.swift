@@ -2,6 +2,7 @@ import Foundation
 
 public struct TaggedPayload: Encodable {
   public let prioritizedWindow: SDKPrioritizedWindow?
+  public let historicalPullID: UUID?
   public let stage: String
   public let startDate: Date?
   public let endDate: Date?
@@ -10,15 +11,29 @@ public struct TaggedPayload: Encodable {
   public let data: VitalAnyEncodable
   public let isFinalChunk: Bool
 
+  enum CodingKeys: String, CodingKey {
+    case prioritizedWindow
+    case historicalPullID = "historical_pull_id"
+    case stage
+    case startDate
+    case endDate
+    case timeZone
+    case provider
+    case data
+    case isFinalChunk
+  }
+
   public init(
     stage: Stage = .daily,
     timeZone: TimeZone,
     provider: Provider.Slug = .manual,
     data: VitalAnyEncodable,
     isFinalChunk: Bool = true,
-    prioritizedWindow: SDKPrioritizedWindow? = nil
+    prioritizedWindow: SDKPrioritizedWindow? = nil,
+    historicalPullID: UUID? = nil
   ) {
     self.prioritizedWindow = prioritizedWindow
+    self.historicalPullID = historicalPullID
     self.provider = provider
     self.data = data
     self.timeZone = timeZone.identifier

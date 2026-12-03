@@ -286,7 +286,8 @@ extension VitalHealthKitClient {
           .appleHealthKit,
           upload.timeZone ?? .current,
           upload.isFinal(hasMore),
-          upload.prioritizedWindow(hasMore)
+          upload.prioritizedWindow(hasMore),
+          upload.historicalPullID
         )
         didPost = true
       } else {
@@ -503,7 +504,7 @@ extension VitalHealthKitClient {
     _ resource: RemappedVitalResource,
     query: Range<Date>,
     state: LocalSyncState
-  ) async throws {
+  ) async throws -> UUID? {
     try await vitalClient.sdkStartHistoricalStage(
       UserSDKHistoricalStageBeginBody(
         rangeStart: query.lowerBound,

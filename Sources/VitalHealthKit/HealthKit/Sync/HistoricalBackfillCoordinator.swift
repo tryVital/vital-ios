@@ -303,12 +303,22 @@ final class HistoricalBackfillCoordinator {
 
       excludeFailedResource(resource)
       guard
-        !Task.isCancelled,
         case let .failed(error) = outcome,
-        isPermanentWindowFailure(error),
         var window = after,
         window.generation == before.generation
       else {
+        continue
+      }
+
+      // A 409 is transient. Clear the registration so the next attempt registers a new pull.
+      if let error = error as? NetworkError, error.statusCode == 409 {
+        window.isRegistered = false
+        window.pullID = nil
+        try storage.setHistoricalBackfill(window, for: resource)
+        continue
+      }
+
+      guard !Task.isCancelled, isPermanentWindowFailure(error) else {
         continue
       }
 
@@ -339,7 +349,7 @@ final class HistoricalBackfillCoordinator {
     // VitalCore's HTTP response validators expose the status as NetworkError.
     if let error = error as? NetworkError {
       let status = error.statusCode
-      return status != 429 && !(500..<600).contains(status)
+      return status != 409 && status != 429 && !(500..<600).contains(status)
     }
 
     return true

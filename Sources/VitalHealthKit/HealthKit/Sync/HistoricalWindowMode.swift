@@ -21,16 +21,16 @@ struct HistoricalWindowMode: SyncMode {
 
   func plan(_ resource: RemappedVitalResource, syncID: SyncProgress.SyncID) async throws -> SyncPlan? {
     // A reset or sign-out may have replaced this backfill since the scheduler read it.
-    guard try client.storage.historicalBackfill(for: resource)?.generation == backfill.generation else {
-      throw CancellationError()
-    }
-
+    var window = try currentWindow(for: resource)
     let state = try await client.getLocalSyncState(syncID: syncID)
 
-    // The recent window starts the backfill and can retry registration if interrupted.
-    if backfill.isRecent {
+    if !window.isRegistered {
       let query = backfill.historyStart ..< backfill.historyEnd
-      try await client.beginHistoricalStage(resource, query: query, state: state)
+      let pullID = try await client.beginHistoricalStage(resource, query: query, state: state)
+      window = try currentWindow(for: resource)
+      window.isRegistered = true
+      window.pullID = pullID
+      try client.storage.setHistoricalBackfill(window, for: resource)
     }
 
     let upload = UploadPolicy(
@@ -38,6 +38,7 @@ struct HistoricalWindowMode: SyncMode {
       timeZone: TimeZone(identifier: backfill.timeZone),
       emptyPayload: emptyPayload(for: resource.wrapped, workoutStream: state.params.workoutStream),
       failFast: true,
+      historicalPullID: window.pullID,
       isFinal: { hasMore in
         !hasMore && backfill.isFinal && reportsProgress
       },
@@ -75,15 +76,7 @@ struct HistoricalWindowMode: SyncMode {
   @discardableResult
   func checkpoint(_ resource: RemappedVitalResource) throws -> Bool {
     let storage = client.storage
-    guard
-      var window = try storage.historicalBackfill(for: resource),
-      window.generation == backfill.generation,
-      window.windowEnd == backfill.windowEnd,
-      !window.completed
-    else {
-      throw CancellationError()
-    }
-
+    var window = try currentWindow(for: resource)
     window.advance()
     try storage.setHistoricalBackfill(window, for: resource)
     storage.clearHistoricalCursors(for: resource)
@@ -93,6 +86,19 @@ struct HistoricalWindowMode: SyncMode {
     }
 
     return window.completed
+  }
+
+  private func currentWindow(for resource: RemappedVitalResource) throws -> HistoricalBackfill {
+    guard
+      let window = try client.storage.historicalBackfill(for: resource),
+      window.generation == backfill.generation,
+      window.windowEnd == backfill.windowEnd,
+      !window.completed
+    else {
+      throw CancellationError()
+    }
+
+    return window
   }
 
   func willEndSuccessfulSync() {}
