@@ -953,7 +953,7 @@ final class HistoricalBackfillTests: XCTestCase {
   }
 
   @MainActor
-  func testUncodedConflictCountsAsWindowFailureAndKeepsRegistration() async throws {
+  func testUncodedConflictIsRecoverableAndKeepsRegistration() async throws {
     let previous = AppStateTracker.shared.state.status
     AppStateTracker.shared.transition(to: .background)
     defer { AppStateTracker.shared.transition(to: previous) }
@@ -990,7 +990,109 @@ final class HistoricalBackfillTests: XCTestCase {
     XCTAssertEqual(registrations, 1)
     let pending = try XCTUnwrap(storage.historicalBackfill(for: resource))
     XCTAssertEqual(storage.historicalPull(for: .body)?.pullID, pullID)
-    XCTAssertEqual(pending.failedAttempts, 1)
+    XCTAssertEqual(pending.failedAttempts, 0)
+  }
+
+  // MARK: Irrecoverable failures
+  // Only a failure that repeats on every retry of the same window may skip it.
+
+  func testRecoverableFailuresNeverSkipAWindow() async throws {
+    let recoverable: [Error] = [
+      HKError(HKError.Code(rawValue: 7)!),
+      HKError(.errorAuthorizationNotDetermined),
+      HKError(.errorHealthDataUnavailable),
+      HKError(.errorDatabaseInaccessible),
+      NetworkError(url: nil, headers: [:], statusCode: 401, payload: nil),
+      NetworkError(url: nil, headers: [:], statusCode: 403, payload: nil),
+      NetworkError(url: nil, headers: [:], statusCode: 404, payload: nil),
+      historicalConflict(nil),
+      NetworkError(url: nil, headers: [:], statusCode: 429, payload: nil),
+      NetworkError(url: nil, headers: [:], statusCode: 503, payload: nil),
+      URLError(.notConnectedToInternet),
+      NSError(domain: "unknown", code: 1),
+    ]
+
+    for error in recoverable {
+      let label = String(describing: error)
+      let (client, storage, fail) = try windowFailureClient(error)
+      let resource = VitalHealthKitStore.remapResource(.body)
+      let pending = try XCTUnwrap(storage.historicalBackfill(for: resource))
+
+      for _ in 1...4 {
+        let finished = try await client.history.syncHistoricalWindows([])
+        XCTAssertFalse(finished, label)
+      }
+
+      // The window waits for the next opportunity instead of being abandoned.
+      let waiting = try XCTUnwrap(storage.historicalBackfill(for: resource))
+      XCTAssertEqual(waiting.windowEnd, pending.windowEnd, label)
+      XCTAssertEqual(waiting.failedAttempts, 0, label)
+
+      fail.set(value: false)
+      let finished = try await client.history.syncHistoricalWindows([])
+      XCTAssertTrue(finished, label)
+      XCTAssertTrue(storage.historicalStageDone(for: resource), label)
+    }
+  }
+
+  func testIrrecoverableFailuresSkipTheWindowAfterThreeAttempts() async throws {
+    let irrecoverable: [Error] = [
+      NetworkError(url: nil, headers: [:], statusCode: 400, payload: nil),
+      NetworkError(url: nil, headers: [:], statusCode: 413, payload: nil),
+      NetworkError(url: nil, headers: [:], statusCode: 422, payload: nil),
+      HKError(.errorInvalidArgument),
+      EncodingError.invalidValue(Double.nan, .init(codingPath: [], debugDescription: "NaN")),
+    ]
+
+    for error in irrecoverable {
+      let label = String(describing: error)
+      let (client, storage, _) = try windowFailureClient(error)
+      let resource = VitalHealthKitStore.remapResource(.body)
+      let pending = try XCTUnwrap(storage.historicalBackfill(for: resource))
+
+      for attempt in 1...2 {
+        _ = try await client.history.syncHistoricalWindows([])
+        let failing = try XCTUnwrap(storage.historicalBackfill(for: resource))
+        XCTAssertEqual(failing.windowEnd, pending.windowEnd, label)
+        XCTAssertEqual(failing.failedAttempts, attempt, label)
+      }
+
+      _ = try await client.history.syncHistoricalWindows([])
+      let skipped = try XCTUnwrap(storage.historicalBackfill(for: resource))
+      XCTAssertLessThan(skipped.windowEnd, pending.windowEnd, label)
+      XCTAssertEqual(skipped.failedAttempts, 0, label)
+    }
+  }
+
+  /// A body backfill whose newest window fails with `error` until `fail` is cleared.
+  private func windowFailureClient(
+    _ error: Error
+  ) throws -> (VitalHealthKitClient, VitalHealthKitStorage, ProtectedBox<Bool>) {
+    let storage = VitalHealthKitStorage(storage: .debug)
+    try storage.setLocalSyncState(state())
+    let fail = ProtectedBox(value: true)
+
+    var store = VitalHealthKitStore.debug
+    store.authorizationState = { _ in ([.body: true], [:], []) }
+    store.readResource = { _, _, _, _ in
+      if fail.value == true {
+        throw error
+      }
+
+      return (nil, [])
+    }
+
+    let client = VitalHealthKitClient(
+      configuration: .init(value: .init()),
+      store: store,
+      storage: storage,
+      vitalClient: .debug
+    )
+
+    // Create the backfill without running a window.
+    let backfill = try XCTUnwrap(HistoricalBackfill.make(state: state(), resource: .body, permissions: []))
+    try storage.setHistoricalBackfill(backfill, for: VitalHealthKitStore.remapResource(.body))
+    return (client, storage, fail)
   }
 
   // MARK: Shared workouts pull

@@ -317,7 +317,7 @@ final class HistoricalBackfillCoordinator {
         continue
       }
 
-      guard !Task.isCancelled, isPermanentWindowFailure(error) else {
+      guard !Task.isCancelled, isIrrecoverableWindowFailure(error) else {
         continue
       }
 
@@ -326,7 +326,7 @@ final class HistoricalBackfillCoordinator {
         try storage.setHistoricalBackfill(window, for: resource)
       } else {
         let syncID = mode.syncID(for: resource, tags: tags)
-        let context = "Skipping historical window \(window.query) after three permanent failures"
+        let context = "Skipping historical window \(window.query) after three irrecoverable failures"
         let progressStore = SyncProgressStore.shared
         progressStore.recordError(syncID, error, context: context)
         progressStore.flush()
@@ -353,23 +353,33 @@ final class HistoricalBackfillCoordinator {
     }
   }
 
-  /// Only failures that are unlikely to resolve on retry count toward abandoning a window.
-  private func isPermanentWindowFailure(_ error: Error) -> Bool {
-    if error is CancellationError || error is URLError || error is TimeoutError {
-      return false
+  /// Only failures that fail the same way on every retry of this window count toward skipping it.
+  ///
+  /// Everything else, e.g. a locked device, HealthKit errors, offline, auth, or server errors,
+  /// is recoverable: the pass moves on and the window is retried at the next opportunity,
+  /// however long that takes.
+  private func isIrrecoverableWindowFailure(_ error: Error) -> Bool {
+    // The payload for this window cannot be encoded.
+    if error is EncodingError {
+      return true
     }
 
-    if let error = error as? HKError, error.code == .errorDatabaseInaccessible {
-      return false
+    // HealthKit rejects this window's query itself.
+    if let error = error as? HKError {
+      return error.code == .errorInvalidArgument
     }
 
-    // VitalCore's HTTP response validators expose the status as NetworkError.
+    // The backend rejects this window's payload.
     if let error = error as? NetworkError {
-      let status = error.statusCode
-      return status != 429 && !(500..<600).contains(status)
+      switch error.statusCode {
+      case 400, 413, 422:
+        return true
+      default:
+        return false
+      }
     }
 
-    return true
+    return false
   }
 
   private func isHistoricalResource(_ resource: RemappedVitalResource, state: LocalSyncState) -> Bool {
