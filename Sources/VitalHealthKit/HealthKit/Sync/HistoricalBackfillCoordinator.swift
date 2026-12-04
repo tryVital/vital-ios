@@ -413,7 +413,7 @@ final class HistoricalBackfillCoordinator {
     } else if error is EncodingError {
       errorType = "encoding"
     } else {
-      errorType = "healthkit_invalid_argument"
+      errorType = "sdk_read_error"
     }
 
     return WindowFailure(errorType: errorType, errorDetails: String(describing: error))

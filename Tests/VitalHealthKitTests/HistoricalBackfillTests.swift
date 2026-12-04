@@ -1285,7 +1285,7 @@ final class HistoricalBackfillTests: XCTestCase {
     XCTAssertEqual(uploads.map(\.final), [true])
     XCTAssertEqual(uploads.first?.data, .summary(.body(BodyPatch(timeZones: [:]))))
     XCTAssertNil(uploads.first?.marker)
-    XCTAssertEqual(uploads.first?.skippedWindows?.map(\.errorType), ["healthkit_invalid_argument"])
+    XCTAssertEqual(uploads.first?.skippedWindows?.map(\.errorType), ["sdk_read_error"])
     XCTAssertTrue(storage.historicalStageDone(for: resource))
   }
 
