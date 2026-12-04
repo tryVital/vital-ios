@@ -265,7 +265,10 @@ public enum AuthenticateRequest {
   /// | None | User A | Sign In user A |
   ///
   /// Your `authenticate` closure can throw CancellationError to abort the identify operation.
-  /// It should only fetch and return credentials. Calling `signOut()` from it is supported.
+  /// It should only fetch and return credentials. Calling `signOut()` from it is supported, either
+  /// awaited directly, or from a `Task` created in it. A sign-out started any other way, e.g.,
+  /// from `Task.detached` or a callback on another queue, waits for identification to finish, so
+  /// the closure must not await it.
   /// Do not invoke or await `signIn` or `identifyExternalUser` from it: session operations are
   /// serialized, so awaiting a nested sign-in or identification would deadlock.
   ///

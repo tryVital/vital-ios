@@ -35,7 +35,8 @@ device is locked, so a sync cannot run before first unlock regardless of where i
    if the configuration is still in the legacy Keychain item, which happens only on the first
    launch after upgrading from 1.9.1 or earlier.
 4. `setConfiguration` runs synchronously and spawns:
-   - `getLocalSyncState()`, which throws `ProtectedDataUnavailableError` before first unlock.
+   - `getLocalSyncState()`, which throws `VitalJWTAuthError.keychainInaccessible` before first
+     unlock.
    - `checkBackgroundUpdates`, which registers observer queries and enables background
      delivery. This reads only the in-memory configuration, HealthKit authorization status,
      the static list of observed sample types, and `BGTaskScheduler`. It must not read
@@ -79,6 +80,8 @@ device is locked, so a sync cannot run before first unlock regardless of where i
 **Resuming after unlock**
 - `resumeSyncDeferredUntilUnlock` runs on `protectedDataDidBecomeAvailableNotification` and on
   foreground. It does nothing until protected data is available and the SDK is configured.
+- The first time it finds protected data available in a process, it publishes the
+  connection status again: `connectionStatus` reads sync state, which read empty before.
 - It also requires a signed-in Core SDK: the in-memory configuration outlives sign-out.
   Sign-out (`resetAutoSync`) forgets the deferred resources.
 - It revalidates `LocalSyncState`, calls `checkBackgroundUpdates` again, and syncs the
@@ -123,7 +126,9 @@ device is locked, so a sync cannot run before first unlock regardless of where i
 - JWT reconciliation runs again on `protectedDataDidBecomeAvailableNotification`.
 - Session operations hold the session gate. `signOut()` from the `identifyExternalUser`
   authenticate closure runs inside a nested sign-out scope instead, since the gate is taken.
-  The scope covers only the closure. Identification waits for every sign-out admitted by the
+  The scope covers only the closure, and only reaches tasks that inherit its task-local
+  value: the closure itself, and `Task {}` created in it. A sign-out from `Task.detached` or
+  another queue waits for the gate, so the closure must not await it. Identification waits for every sign-out admitted by the
   scope before it continues. A sign-out started after the closure returns acquires the gate.
 
 ## Timings

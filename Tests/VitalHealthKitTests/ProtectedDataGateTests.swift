@@ -1,5 +1,6 @@
 import XCTest
 import HealthKit
+import Combine
 
 @_spi(VitalSDKInternals) @testable import VitalCore
 @testable import VitalHealthKit
@@ -60,5 +61,35 @@ final class ProtectedDataGateTests: XCTestCase {
     client.resumeSyncDeferredUntilUnlock()
 
     XCTAssertEqual(client.resourcesDeferredUntilUnlock.drain(), [activity])
+  }
+
+  func testConnectionStatusIsPublishedAgainOnceAfterUnlock() {
+    let client = VitalHealthKitClient(configuration: .init(value: .init()), store: .debug, storage: .init(storage: .debug))
+    let emissions = EmissionCount()
+    let cancellable = client.connectionStatusPublisher().sink { _ in emissions.increment() }
+    defer { cancellable.cancel() }
+    XCTAssertEqual(emissions.value, 1)
+
+    client.isProtectedDataAvailable = { false }
+    client.resumeSyncDeferredUntilUnlock()
+    XCTAssertEqual(emissions.value, 1)
+
+    client.isProtectedDataAvailable = { true }
+    client.resumeSyncDeferredUntilUnlock()
+    client.resumeSyncDeferredUntilUnlock()
+    XCTAssertEqual(emissions.value, 2)
+  }
+}
+
+private final class EmissionCount: @unchecked Sendable {
+  private let lock = NSLock()
+  private var count = 0
+
+  var value: Int {
+    lock.withLock { count }
+  }
+
+  func increment() {
+    lock.withLock { count += 1 }
   }
 }

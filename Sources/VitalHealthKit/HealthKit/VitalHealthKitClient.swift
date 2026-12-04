@@ -98,6 +98,7 @@ public enum PermissionOutcome: Equatable, Sendable {
   /// Sync state is stored in UserDefaults, which reads empty before first unlock.
   var isProtectedDataAvailable: () -> Bool = { VitalProtectedData.isAvailableAfterFirstUnlock }
   let resourcesDeferredUntilUnlock = DeferredResources()
+  let protectedDataBecameAvailable = OnceFlag()
   private let backendSyncStateParkingLot = ParkingLot()
   private let connectDisconnectParkingLot = ParkingLot()
 
@@ -594,9 +595,18 @@ extension VitalHealthKitClient {
   /// Catches up on work skipped before first unlock: observers that could not be set up because
   /// authorization was undetermined, sync state revalidation, and deferred resource syncs.
   func resumeSyncDeferredUntilUnlock() {
+    guard isProtectedDataAvailable() else {
+      return
+    }
+
+    // `connectionStatus` reads sync state, which read empty before first unlock.
+    // Publish it again once, after it becomes readable.
+    if protectedDataBecameAvailable.markOnce() {
+      _connectionStatusDidChange.send(())
+    }
+
     // The in-memory configuration outlives sign-out, so check the Core SDK status as well.
     guard
-      isProtectedDataAvailable(),
       self.configuration.isNil() == false,
       VitalClient.status.contains(.signedIn)
     else {

@@ -633,3 +633,16 @@ final class DeferredResources: @unchecked Sendable {
     }
   }
 }
+
+final class OnceFlag: @unchecked Sendable {
+  private let lock = NSLock()
+  private var marked = false
+
+  /// - returns: `true` for the first call only.
+  func markOnce() -> Bool {
+    lock.withLock {
+      defer { marked = true }
+      return !marked
+    }
+  }
+}
