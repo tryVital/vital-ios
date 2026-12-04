@@ -642,7 +642,8 @@ extension VitalHealthKitClient {
         }
         // OR has no sync attempt
         // OR has errored
-        guard let lastStatus = resourceProgress.latestSync?.lastStatus else {
+        // History retries on its own, so only the daily lane decides whether to rescue.
+        guard let lastStatus = resourceProgress.latestDailySync?.lastStatus else {
           return true
         }
 
@@ -1194,7 +1195,7 @@ extension VitalHealthKitClient {
 
   @available(*, deprecated, message:"Use `VitalHealthKitClient.shared.syncProgress`.")
   public func dateOfLastSync(for resource: VitalResource) -> Date? {
-    return SyncProgressStore.shared.get().backfillTypes[resource.backfillType]?.latestSync?.end
+    return SyncProgressStore.shared.get().backfillTypes[resource.backfillType]?.latestDailySync?.end
   }
 }
 

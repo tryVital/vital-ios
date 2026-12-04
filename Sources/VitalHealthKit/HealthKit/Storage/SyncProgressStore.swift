@@ -105,6 +105,18 @@ public struct SyncProgress: Codable {
       statuses.append(Event(timestamp: timestamp, type: status, errorDetails: errorDetails))
     }
 
+    /// Keeps the first status and the latest `count` statuses.
+    ///
+    /// Historical windows of a whole backfill log into one sync, so it would otherwise grow
+    /// with every window, chunk and retry.
+    mutating func pruneStatuses(keepingLast count: Int) {
+      guard statuses.count > count + 1 else {
+        return
+      }
+
+      statuses.removeSubrange(1 ..< statuses.count - count)
+    }
+
     public mutating func pruneDeprioritizedStatus(afterFirst count: Int) {
       let indicesToDelete = IndexSet(
         statuses.dropFirst(count).indices.filter { statuses[$0].type == .deprioritized }
@@ -133,8 +145,22 @@ public struct SyncProgress: Codable {
     public var dataCount: Int = 0
     public var firstAsked: Date? = nil
 
+    /// The most recently updated sync of either lane.
     public var latestSync: Sync? {
       syncs.last
+    }
+
+    /// The most recently updated daily sync, falling back to `latestSync` before the first one.
+    ///
+    /// Historical windows run alongside daily syncs and log separately, so they must not hide
+    /// the state of daily sync.
+    public var latestDailySync: Sync? {
+      syncs.last { !$0.tags.contains(.historicalStage) } ?? latestSync
+    }
+
+    /// The most recently updated historical stage sync.
+    public var latestHistoricalSync: Sync? {
+      syncs.last { $0.tags.contains(.historicalStage) }
     }
 
     mutating func with(_ action: (inout Self) -> Void) {
@@ -236,10 +262,20 @@ final class SyncProgressStore {
           break
         }
 
+        sync.pruneStatuses(keepingLast: maxStatusesPerSync)
+
         $0.syncs.append(sync)
       } else {
-        if $0.syncs.count > 50 {
-          $0.syncs.removeFirst()
+        // Each lane keeps its own most recent syncs, so frequent daily syncs never purge history.
+        // `syncs` is ordered by last update, so the first match is the least recently updated.
+        let isHistorical = id.tags.contains(.historicalStage)
+        let syncs = $0.syncs
+        let lane = syncs.indices.filter { index in
+          syncs[index].tags.contains(.historicalStage) == isHistorical
+        }
+        let limit = isHistorical ? maxHistoricalSyncs : maxDailySyncs
+        if lane.count > limit, let oldest = lane.first {
+          $0.syncs.remove(at: oldest)
         }
 
         $0.syncs.append(
@@ -294,6 +330,10 @@ final class SyncProgressStore {
     }
   }
 }
+
+let maxStatusesPerSync = 100
+let maxDailySyncs = 50
+let maxHistoricalSyncs = 10
 
 enum SyncProgressGistKey: GistKey {
   typealias T = SyncProgress

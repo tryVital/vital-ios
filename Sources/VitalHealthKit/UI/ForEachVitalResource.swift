@@ -59,23 +59,33 @@ public struct ForEachVitalResource: View {
 
       } label: {
         HStack {
-          if let sync = resource.latestSync {
+          if let sync = resource.latestDailySync {
             icon(for: sync.lastStatus)
               .frame(width: 22, height: 22)
           }
 
           VStack(alignment: .leading) {
             Text("\(key.rawValue)")
-            if let tags = resource.latestSync?.tags {
+            if let tags = resource.latestDailySync?.tags {
               Text(verbatim: "\(tags.map(String.init(describing:)).sorted().joined(separator: ", "))")
                 .foregroundColor(Color.secondary)
                 .font(Font.subheadline)
+            }
+
+            if let history = resource.latestHistoricalSync {
+              HStack(spacing: 4) {
+                icon(for: history.lastStatus)
+                  .frame(width: 14, height: 14)
+                Text(verbatim: "History: \(String(describing: history.lastStatus))")
+              }
+              .foregroundColor(Color.secondary)
+              .font(Font.footnote)
             }
           }
 
           Spacer()
           VStack(alignment: .trailing) {
-            if let lastUpdated = resource.latestSync?.statuses.last?.timestamp {
+            if let lastUpdated = resource.latestDailySync?.statuses.last?.timestamp {
               Text(verbatim: timeFormatter.string(from: lastUpdated))
 
               Text(verbatim: dateFormatter.string(from: lastUpdated))
@@ -248,12 +258,30 @@ private struct ResourceProgressDetailView: View {
     let items: [SyncProgress.Sync]
   }
 
+  enum Lane: String, CaseIterable, Identifiable {
+    case daily = "Daily"
+    case historical = "Historical"
+
+    var id: String { rawValue }
+
+    func contains(_ sync: SyncProgress.Sync) -> Bool {
+      switch self {
+      case .daily:
+        return !sync.tags.contains(.historicalStage)
+      case .historical:
+        return sync.tags.contains(.historicalStage)
+      }
+    }
+  }
+
   let key: BackfillType
   @Binding var resource: SyncProgress.Resource
+  @State var lane = Lane.daily
 
   var sections: [ItemSection] {
     let calendar = GregorianCalendar(timeZone: .current)
-    let groups = Dictionary(grouping: resource.syncs) { calendar.floatingDate(of: $0.start) }
+    let syncs = resource.syncs.filter(lane.contains)
+    let groups = Dictionary(grouping: syncs) { calendar.floatingDate(of: $0.start) }
     let sortedGroups = groups.sorted(by: { $0.key > $1.key })
 
     return sortedGroups.map { date, items in
@@ -266,6 +294,15 @@ private struct ResourceProgressDetailView: View {
 
   var body: some View {
     List {
+      Section {
+        Picker("Lane", selection: $lane) {
+          ForEach(Lane.allCases) { lane in
+            Text(lane.rawValue).tag(lane)
+          }
+        }
+        .pickerStyle(.segmented)
+      }
+
       Section {
         NavigationLink {
           ResourceSystemEventView(key: key, resource: $resource)

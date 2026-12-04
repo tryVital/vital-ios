@@ -993,6 +993,92 @@ final class HistoricalBackfillTests: XCTestCase {
     XCTAssertEqual(pending.failedAttempts, 0)
   }
 
+  // MARK: Sync progress with concurrent lanes
+
+  func testDailyStateIsNotHiddenByHistoricalWindows() {
+    let store = SyncProgressStore()
+    store.clear()
+    let daily = SyncProgress.SyncID(resource: .body, tags: [], start: Date(timeIntervalSinceReferenceDate: 100))
+    let history = SyncProgress.SyncID(resource: .body, tags: [.historicalStage], start: Date(timeIntervalSinceReferenceDate: 50))
+
+    store.recordSync(daily, .started)
+    store.recordSync(history, .started)
+    store.recordSync(daily, .error)
+    store.recordSync(history, .completed)
+
+    let resource = store.get().backfillTypes[.body]
+    // History updated last, but the daily lane still reports its own failure.
+    XCTAssertEqual(resource?.latestSync?.start, history.start)
+    XCTAssertEqual(resource?.latestDailySync?.start, daily.start)
+    XCTAssertEqual(resource?.latestDailySync?.lastStatus, .error)
+    XCTAssertEqual(resource?.latestHistoricalSync?.lastStatus, .completed)
+  }
+
+  func testDailySyncFallsBackToTheOnlySyncBeforeTheFirstDailyOne() {
+    let store = SyncProgressStore()
+    store.clear()
+    let legacyHistory = SyncProgress.SyncID(resource: .sleep, tags: [.historicalStage])
+    store.recordSync(legacyHistory, .error)
+
+    let resource = store.get().backfillTypes[.sleep]
+    XCTAssertEqual(resource?.latestDailySync?.lastStatus, .error)
+  }
+
+  func testDailySyncsNeverPurgeHistoricalSyncs() {
+    let store = SyncProgressStore()
+    store.clear()
+    let history = SyncProgress.SyncID(resource: .body, tags: [.historicalStage], start: Date(timeIntervalSinceReferenceDate: 1))
+    store.recordSync(history, .started)
+
+    for offset in 0 ..< 3 * maxDailySyncs {
+      let daily = SyncProgress.SyncID(resource: .body, tags: [], start: Date(timeIntervalSinceReferenceDate: Double(10 + offset)))
+      store.recordSync(daily, .completed)
+    }
+
+    let syncs = store.get().backfillTypes[.body]?.syncs ?? []
+    let dailyStarts = syncs.filter { !$0.tags.contains(.historicalStage) }.map(\.start)
+    XCTAssertEqual(syncs.filter { $0.tags.contains(.historicalStage) }.map(\.start), [history.start])
+
+    // The most recent daily syncs survive.
+    XCTAssertEqual(dailyStarts.count, maxDailySyncs + 1)
+    XCTAssertEqual(dailyStarts.last, Date(timeIntervalSinceReferenceDate: Double(10 + 3 * maxDailySyncs - 1)))
+  }
+
+  func testHistoricalSyncsNeverPurgeDailySyncs() {
+    let store = SyncProgressStore()
+    store.clear()
+    let daily = SyncProgress.SyncID(resource: .body, tags: [], start: Date(timeIntervalSinceReferenceDate: 1))
+    store.recordSync(daily, .completed)
+
+    for offset in 0 ..< 3 * maxHistoricalSyncs {
+      let history = SyncProgress.SyncID(resource: .body, tags: [.historicalStage], start: Date(timeIntervalSinceReferenceDate: Double(10 + offset)))
+      store.recordSync(history, .completed)
+    }
+
+    let syncs = store.get().backfillTypes[.body]?.syncs ?? []
+    XCTAssertEqual(syncs.filter { !$0.tags.contains(.historicalStage) }.map(\.start), [daily.start])
+    XCTAssertEqual(syncs.filter { $0.tags.contains(.historicalStage) }.count, maxHistoricalSyncs + 1)
+  }
+
+  func testLongRunningHistoricalSyncKeepsBoundedStatuses() {
+    let store = SyncProgressStore()
+    store.clear()
+    let history = SyncProgress.SyncID(resource: .body, tags: [.historicalStage], start: Date(timeIntervalSinceReferenceDate: 50))
+
+    store.recordSync(history, .started)
+    for _ in 0 ..< 500 {
+      store.recordSync(history, .readChunk)
+      store.recordSync(history, .uploadedChunk, dataCount: 1)
+    }
+    store.recordSync(history, .completed)
+
+    let sync = store.get().backfillTypes[.body]?.latestHistoricalSync
+    XCTAssertEqual(sync?.statuses.count, maxStatusesPerSync + 1)
+    XCTAssertEqual(sync?.statuses.first?.type, .started)
+    XCTAssertEqual(sync?.lastStatus, .completed)
+    XCTAssertEqual(sync?.dataCount, 500)
+  }
+
   // MARK: Irrecoverable failures
   // Only a failure that repeats on every retry of the same window may skip it.
 
