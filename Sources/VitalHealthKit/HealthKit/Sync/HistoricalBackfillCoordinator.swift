@@ -310,8 +310,8 @@ final class HistoricalBackfillCoordinator {
         continue
       }
 
-      // The backend no longer tracks our pull. This is transient:
-      // forget the shared pull ID so the next window registers again.
+      // The backend rejected our pull or key. This is transient:
+      // the next window registers again with a new key.
       if requiresHistoricalRegistration(error) {
         try mode.forgetPullID(for: resource)
         continue
@@ -346,7 +346,7 @@ final class HistoricalBackfillCoordinator {
     }
 
     switch response.errorType {
-    case "historical_pull_superseded", "historical_stage_not_registered":
+    case "historical_pull_superseded", "historical_stage_not_registered", "idempotency_key_conflicted":
       return true
     default:
       return false

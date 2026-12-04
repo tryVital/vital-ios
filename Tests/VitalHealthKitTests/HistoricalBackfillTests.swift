@@ -1037,7 +1037,6 @@ final class HistoricalBackfillTests: XCTestCase {
     XCTAssertEqual(registrations.first?.backfillType, .workouts)
     XCTAssertEqual(registrations.first?.idempotencyKey, storage.historicalPull(for: .workouts)?.idempotencyKey)
     XCTAssertTrue(uploads.allSatisfy { $0.pullID == pullID })
-    XCTAssertEqual(storage.historicalPull(for: .workouts)?.done, true)
     XCTAssertTrue(storage.historicalStageDone(for: VitalHealthKitStore.remapResource(.workout)))
     XCTAssertTrue(storage.historicalStageDone(for: VitalHealthKitStore.remapResource(.workoutStream)))
   }
@@ -1096,36 +1095,71 @@ final class HistoricalBackfillTests: XCTestCase {
     XCTAssertEqual(uploads.last?.isStream, true)
   }
 
-  func testDonePullIsNeverRegisteredAgain() async throws {
+  func testLaterRegistrationReusesTheStoredKey() async throws {
     let local = state()
     let storage = VitalHealthKitStorage(storage: .debug)
     try storage.setLocalSyncState(local)
 
-    // e.g. the connection was paused until the streams had sent the final upload.
+    // e.g. the streams sent the final upload while the connection was paused, and a
+    // restarted workout lane now registers. The same key returns the same pull, never a reset one.
     let range = try XCTUnwrap(HistoricalBackfill.make(state: local, resource: .workout, permissions: []))
-    let closed = HistoricalPull(historyStart: range.historyStart, historyEnd: range.historyEnd, pullID: nil, done: true)
-    try storage.setHistoricalPull(closed, for: .workouts)
+    let stored = HistoricalPull(historyStart: range.historyStart, historyEnd: range.historyEnd)
+    try storage.setHistoricalPull(stored, for: .workouts)
 
-    var registrations = 0
+    let pullID = UUID()
+    var keys: [UUID] = []
     var uploads: [WorkoutPullUpload] = []
     let client = workoutPullClient(
       storage: storage,
       authorized: [.workout],
-      register: { _ in
-        registrations += 1
-        return UUID()
+      register: { body in
+        keys.append(body.idempotencyKey)
+        return pullID
       },
       upload: { uploads.append($0) }
     )
 
     let finished = try await client.history.syncHistoricalWindows([])
     XCTAssertTrue(finished)
+    XCTAssertEqual(keys, [stored.idempotencyKey])
+    XCTAssertTrue(uploads.allSatisfy { $0.pullID == pullID })
+    XCTAssertEqual(storage.historicalPull(for: .workouts)?.idempotencyKey, stored.idempotencyKey)
+  }
 
-    // A registration now would reset the completed pull into one that nothing closes.
-    XCTAssertEqual(registrations, 0)
-    XCTAssertFalse(uploads.isEmpty)
-    XCTAssertTrue(uploads.allSatisfy { $0.pullID == nil && $0.marker == nil })
-    XCTAssertEqual(storage.historicalPull(for: .workouts), closed)
+  func testCodedConflictsRegisterAgainWithANewKey() async throws {
+    for errorType in ["historical_pull_superseded", "historical_stage_not_registered", "idempotency_key_conflicted"] {
+      let storage = VitalHealthKitStorage(storage: .debug)
+      try storage.setLocalSyncState(state())
+      var keys: [UUID] = []
+      var rejected = false
+      var uploads: [WorkoutPullUpload] = []
+      let client = workoutPullClient(
+        storage: storage,
+        authorized: [.workout],
+        register: { body in
+          keys.append(body.idempotencyKey)
+          return UUID()
+        },
+        upload: { upload in
+          uploads.append(upload)
+          if !rejected {
+            rejected = true
+            throw historicalConflict(errorType)
+          }
+        }
+      )
+
+      let firstPass = try await client.history.syncHistoricalWindows([])
+      XCTAssertFalse(firstPass, errorType)
+      let secondPass = try await client.history.syncHistoricalWindows([])
+      XCTAssertTrue(secondPass, errorType)
+      XCTAssertEqual(keys.count, 2, errorType)
+      XCTAssertNotEqual(keys.first, keys.last, errorType)
+      XCTAssertEqual(storage.historicalPull(for: .workouts)?.idempotencyKey, keys.last, errorType)
+
+      // A coded conflict is transient: it never counts toward skipping the window.
+      XCTAssertEqual(uploads.filter(\.final).count, 1, errorType)
+    }
   }
 
   func testSupersededPullIsReplacedForBothWorkoutsAndStreams() async throws {
@@ -1167,7 +1201,6 @@ final class HistoricalBackfillTests: XCTestCase {
     XCTAssertTrue(uploads.contains { $0.isStream })
     XCTAssertTrue(uploads.allSatisfy { $0.pullID == replacementID })
     XCTAssertEqual(storage.historicalPull(for: .workouts)?.pullID, replacementID)
-    XCTAssertEqual(storage.historicalPull(for: .workouts)?.done, true)
   }
 
   func testWorkoutsCloseOutTheirOwnPullWithoutStreams() async throws {
@@ -1186,7 +1219,6 @@ final class HistoricalBackfillTests: XCTestCase {
     XCTAssertEqual(uploads.filter { $0.marker?.done == true }.count, 1)
     XCTAssertEqual(uploads.filter(\.final).count, 1)
     XCTAssertEqual(uploads.last?.final, true)
-    XCTAssertEqual(storage.historicalPull(for: .workouts)?.done, true)
   }
 
   /// A client whose workouts and workout streams read nothing, like an empty HealthKit store.

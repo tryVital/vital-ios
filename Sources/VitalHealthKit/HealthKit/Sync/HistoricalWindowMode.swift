@@ -59,11 +59,8 @@ struct HistoricalWindowMode: SyncMode {
     let storage = client.storage
     let backfillType = HistoricalBackfill.pullResource(for: resource.wrapped).backfillType
     var pull = currentPull(backfillType)
-    guard
-      pull.pullID == nil,
-      !pull.done
-    else {
-      return pull.pullID
+    if let pullID = pull.pullID {
+      return pullID
     }
 
     pull.pullID = try await client.beginHistoricalStage(
@@ -89,8 +86,9 @@ struct HistoricalWindowMode: SyncMode {
     return HistoricalPull(historyStart: backfill.historyStart, historyEnd: backfill.historyEnd)
   }
 
-  /// Another registration replaced our pull, e.g. another install of the app.
-  /// The next window registers a new pull with a new key, so the latest registration wins.
+  /// The backend no longer accepts our pull: another registration replaced it (e.g. another install),
+  /// or it never registered our key. The next window registers a new pull with a new key,
+  /// so the latest registration wins.
   func forgetPullID(for resource: RemappedVitalResource) throws {
     let backfillType = HistoricalBackfill.pullResource(for: resource.wrapped).backfillType
     var pull = currentPull(backfillType)
@@ -126,15 +124,6 @@ struct HistoricalWindowMode: SyncMode {
 
     if window.completed {
       storage.markHistoricalStageDone(for: resource)
-    }
-
-    // Only the resource that reports progress sends the final upload, so it closes the pull.
-    // A window skipped after repeated failures also closes it, so nothing registers it again.
-    if window.completed && reportsProgress {
-      let backfillType = HistoricalBackfill.pullResource(for: resource.wrapped).backfillType
-      var pull = currentPull(backfillType)
-      pull.done = true
-      try storage.setHistoricalPull(pull, for: backfillType)
     }
 
     return window.completed

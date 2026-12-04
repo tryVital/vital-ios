@@ -154,19 +154,18 @@ extension HistoricalBackfill {
 struct HistoricalPull: Codable, Equatable {
   let historyStart: Date
   let historyEnd: Date
-  /// Sent with every registration of this pull, so the backend returns the same pull ID
-  /// to both lanes and to retries, whatever the pull's status.
+  /// Sent with every registration of this pull. The backend returns the same pull ID for the
+  /// same key whatever the pull's status, so both lanes and retries, even after the final
+  /// upload, never reset the pull.
   var idempotencyKey = UUID()
-  /// `nil` until the backend tracks the pull, or after it reported the pull superseded.
+  /// `nil` until the backend tracks the pull, or after it rejected the pull with a coded 409.
   var pullID: UUID? = nil
-  /// The final upload was sent. Nothing needs the pull registered after that.
-  var done = false
 
-  init(historyStart: Date, historyEnd: Date, pullID: UUID? = nil, done: Bool = false) {
+  init(historyStart: Date, historyEnd: Date, idempotencyKey: UUID = UUID(), pullID: UUID? = nil) {
     self.historyStart = historyStart
     self.historyEnd = historyEnd
+    self.idempotencyKey = idempotencyKey
     self.pullID = pullID
-    self.done = done
   }
 
   init(from decoder: Decoder) throws {
@@ -175,7 +174,6 @@ struct HistoricalPull: Codable, Equatable {
     historyEnd = try container.decode(Date.self, forKey: .historyEnd)
     idempotencyKey = try container.decodeIfPresent(UUID.self, forKey: .idempotencyKey) ?? UUID()
     pullID = try container.decodeIfPresent(UUID.self, forKey: .pullID)
-    done = try container.decode(Bool.self, forKey: .done)
   }
 
   /// The legacy single-query stage stores no pull, so it derives its key from what it registers:
