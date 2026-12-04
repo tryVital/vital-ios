@@ -18,8 +18,7 @@ extension VitalHealthKitClient {
   func nudgeHistory(_ tags: Set<SyncContextTag>) async {
     guard
       !Task.isCancelled,
-      !pauseSynchronization,
-      configuration.value?.mode.isAutomatic == true
+      !pauseSynchronization
     else {
       return
     }
@@ -274,42 +273,33 @@ extension VitalHealthKitClient {
         return 0
       }
 
-      let didPost: Bool
-      if configuration.mode.isAutomatic {
-        let emptySuffix = data.shouldSkipPost ? ",empty" : ""
-        VitalLogger.healthKit.info("[\(description)] begin upload: \(instruction.stage)\(emptySuffix)", source: "Sync")
+      let emptySuffix = data.shouldSkipPost ? ",empty" : ""
+      VitalLogger.healthKit.info("[\(description)] begin upload: \(instruction.stage)\(emptySuffix)", source: "Sync")
 
-        // Tagged payloads use the user's timezone.
-        try await vitalClient.post(
-          data,
-          upload.stage,
-          .appleHealthKit,
-          upload.timeZone ?? .current,
-          upload.isFinal(hasMore),
-          upload.prioritizedWindow(hasMore),
-          upload.historicalPullID,
-          upload.skippedWindows(hasMore)
-        )
-        didPost = true
-      } else {
-        VitalLogger.healthKit.info("[\(description)] upload skipped in manual mode", source: "Sync")
-        didPost = false
+      // Tagged payloads use the user's timezone.
+      try await vitalClient.post(
+        data,
+        upload.stage,
+        .appleHealthKit,
+        upload.timeZone ?? .current,
+        upload.isFinal(hasMore),
+        upload.prioritizedWindow(hasMore),
+        upload.historicalPullID,
+        upload.skippedWindows(hasMore)
+      )
+
+      switch data {
+      case let .summary(.workout(patch)) where resource == .workout && state.params.workoutStream:
+        await workoutStreamWorklist.enqueue(patch.workouts, lane: mode.lane)
+
+      case let .summary(.workoutStream(patch)) where resource == .workoutStream:
+        await workoutStreamWorklist.complete(patch.workouts.map(\.id), lane: mode.lane)
+
+      default:
+        break
       }
 
-      if didPost {
-        switch data {
-        case let .summary(.workout(patch)) where resource == .workout && state.params.workoutStream:
-          await workoutStreamWorklist.enqueue(patch.workouts, lane: mode.lane)
-
-        case let .summary(.workoutStream(patch)) where resource == .workoutStream:
-          await workoutStreamWorklist.complete(patch.workouts.map(\.id), lane: mode.lane)
-
-        default:
-          break
-        }
-      }
-
-      // Save the anchor after a successful upload or manual read.
+      // Save the anchor after a successful upload.
       anchors.forEach(plan.anchors.store(entity:))
       for anchor in anchors {
         if let artifactDirectory = anchor.artifactDirectory {
@@ -527,9 +517,8 @@ extension VitalHealthKitClient {
       return true
     }
 
-    // Fresh automatic connections opt in to windowed history when their state is loaded.
-    let usesWindowedHistory = storage.getLocalSyncState()?.sampleQueryHistory
-      ?? (configuration.value?.mode.isAutomatic == true)
+    // Fresh connections opt in to windowed history when their state is loaded.
+    let usesWindowedHistory = storage.getLocalSyncState()?.sampleQueryHistory ?? true
     if usesWindowedHistory {
       return true
     }

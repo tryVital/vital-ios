@@ -18,7 +18,6 @@ final class HistoricalBackfillCoordinator {
   func claims(_ resource: RemappedVitalResource) -> Bool {
     let client = self.client
     guard
-      client.configuration.value?.mode.isAutomatic == true,
       !client.storage.historicalStageDone(for: resource),
       resource.wrapped != .profile
     else {
@@ -101,7 +100,6 @@ final class HistoricalBackfillCoordinator {
     let client = self.client
     guard
       AppStateTracker.shared.state.status == .foreground,
-      client.configuration.value?.mode.isAutomatic == true,
       !client.pauseSynchronization,
       let state = client.storage.getLocalSyncState(),
       state.sampleQueryHistory
@@ -207,10 +205,7 @@ final class HistoricalBackfillCoordinator {
       try Task.checkCancellation()
 
       let state = try await client.getLocalSyncState()
-      guard
-        client.configuration.value?.mode.isAutomatic == true,
-        state.sampleQueryHistory
-      else {
+      guard state.sampleQueryHistory else {
         return true
       }
 
@@ -265,6 +260,12 @@ final class HistoricalBackfillCoordinator {
           // Save the domain first so an interrupted reset repeats the window.
           try storage.setHistoricalBackfill(candidate, for: resource)
           storage.clearHistoricalCursors(for: resource)
+
+          // A restarted backfill reads its skipped windows again. A first backfill keeps them:
+          // e.g. streams enabled later share the pull with workouts already in progress.
+          if saved != nil {
+            try forgetSkippedWindows(of: candidate, for: historyResource)
+          }
         }
       }
 
@@ -311,43 +312,66 @@ final class HistoricalBackfillCoordinator {
         continue
       }
 
-      excludeFailedResource(resource)
-      guard
-        case let .failed(error) = outcome,
-        var window = after,
-        window.generation == before.generation
-      else {
-        continue
+      // Like a window that completed, a skipped window that closed lets the pass continue.
+      let skipped = try await recordWindowFailure(
+        resource,
+        outcome: outcome,
+        window: after,
+        generation: before.generation,
+        mode: mode,
+        tags: tags
+      )
+      if !skipped {
+        excludeFailedResource(resource)
       }
-
-      // The backend rejected our pull or key. This is transient:
-      // the next window registers again with a new key.
-      if requiresHistoricalRegistration(error) {
-        try mode.forgetPullID(for: resource)
-        continue
-      }
-
-      guard !Task.isCancelled, isIrrecoverableWindowFailure(error) else {
-        continue
-      }
-
-      window.failedAttempts += 1
-      if window.failedAttempts < 3 {
-        try storage.setHistoricalBackfill(window, for: resource)
-        continue
-      }
-
-      let syncID = mode.syncID(for: resource, tags: tags)
-      let context = "Skipping historical window \(window.query) after three irrecoverable failures"
-      let progressStore = SyncProgressStore.shared
-      progressStore.recordError(syncID, error, context: context)
-      progressStore.flush()
-
-      let failure = windowFailure(error)
-      window.skippedFailure = failure
-      try storage.setHistoricalBackfill(window, for: resource)
-      _ = try await closeSkippedWindow(resource, failure: failure, mode: mode, tags: tags)
     }
+  }
+
+  /// Counts an irrecoverable failure of the window, and skips the window at the third.
+  /// Returns whether the window was skipped and closed.
+  private func recordWindowFailure(
+    _ resource: RemappedVitalResource,
+    outcome: SyncRunOutcome,
+    window: HistoricalBackfill?,
+    generation: UUID,
+    mode: HistoricalWindowMode,
+    tags: Set<SyncContextTag>
+  ) async throws -> Bool {
+    guard
+      case let .failed(error) = outcome,
+      var window,
+      window.generation == generation
+    else {
+      return false
+    }
+
+    // The backend rejected our pull or key. This is transient:
+    // the next window registers again with a new key.
+    if requiresHistoricalRegistration(error) {
+      try mode.forgetPullID(for: resource)
+      return false
+    }
+
+    guard !Task.isCancelled, isIrrecoverableWindowFailure(error) else {
+      return false
+    }
+
+    window.failedAttempts += 1
+    if window.failedAttempts < 3 {
+      try client.storage.setHistoricalBackfill(window, for: resource)
+      return false
+    }
+
+    let syncID = mode.syncID(for: resource, tags: tags)
+    let context = "Skipping historical window \(window.query) after three irrecoverable failures"
+    let progressStore = SyncProgressStore.shared
+    progressStore.recordError(syncID, error, context: context)
+    progressStore.flush()
+
+    let failure = windowFailure(error)
+    window.skippedFailure = failure
+    try client.storage.setHistoricalBackfill(window, for: resource)
+    return try await closeSkippedWindow(resource, failure: failure, mode: mode, tags: tags)
   }
 
   /// Closes the skipped window. Returns whether the window advanced.
@@ -390,6 +414,11 @@ final class HistoricalBackfillCoordinator {
   }
 
   private func requiresHistoricalRegistration(_ error: Error) -> Bool {
+    var error = error
+    if let setupError = error as? HistoricalWindowSetupError {
+      error = setupError.underlying
+    }
+
     guard
       let error = error as? NetworkError,
       error.statusCode == 409,
@@ -410,7 +439,7 @@ final class HistoricalBackfillCoordinator {
   /// Only failures that fail the same way on every retry of this window count toward skipping it.
   ///
   /// Everything else, e.g. a locked device, HealthKit errors, offline, auth, or server errors,
-  /// is recoverable: the pass moves on and the window is retried at the next opportunity,
+  /// or any failure before the window is read (`HistoricalWindowSetupError`), is recoverable: the pass moves on and the window is retried at the next opportunity,
   /// however long that takes.
   private func isIrrecoverableWindowFailure(_ error: Error) -> Bool {
     // The payload for this window cannot be encoded.
@@ -445,6 +474,22 @@ final class HistoricalBackfillCoordinator {
     default:
       return true
     }
+  }
+
+  private func forgetSkippedWindows(of backfill: HistoricalBackfill, for historyResource: VitalResource) throws {
+    let storage = client.storage
+    let backfillType = historyResource.backfillType
+    guard
+      var pull = storage.historicalPull(for: backfillType),
+      pull.historyStart == backfill.historyStart,
+      pull.historyEnd == backfill.historyEnd,
+      !pull.skippedWindows.isEmpty
+    else {
+      return
+    }
+
+    pull.skippedWindows = []
+    try storage.setHistoricalPull(pull, for: backfillType)
   }
 
   private func needsNewHistoricalDomain(_ saved: HistoricalBackfill?, candidate: HistoricalBackfill) -> Bool {

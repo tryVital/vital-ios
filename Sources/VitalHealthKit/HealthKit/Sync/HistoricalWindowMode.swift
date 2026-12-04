@@ -1,6 +1,16 @@
 import Foundation
 @_spi(VitalSDKInternals) import VitalCore
 
+/// A failure before the window is read, e.g. refreshing the sync state or registering the pull.
+/// It says nothing about the window's data, so it never counts toward skipping the window.
+struct HistoricalWindowSetupError: Error, CustomStringConvertible {
+  let underlying: Error
+
+  var description: String {
+    String(describing: underlying)
+  }
+}
+
 struct HistoricalWindowMode: SyncMode {
   let client: VitalHealthKitClient
   let backfill: HistoricalBackfill
@@ -22,8 +32,17 @@ struct HistoricalWindowMode: SyncMode {
   func plan(_ resource: RemappedVitalResource, syncID: SyncProgress.SyncID) async throws -> SyncPlan? {
     // A reset or sign-out may have replaced this backfill since the scheduler read it.
     _ = try currentWindow(for: resource)
-    let state = try await client.getLocalSyncState(syncID: syncID)
-    let pullID = try await registeredPullID(for: resource)
+    let state: LocalSyncState
+    let pullID: UUID?
+    do {
+      state = try await client.getLocalSyncState(syncID: syncID)
+      pullID = try await registeredPullID(for: resource)
+    } catch let error as CancellationError {
+      throw error
+    } catch {
+      throw HistoricalWindowSetupError(underlying: error)
+    }
+
     let skippedWindows = reportedSkippedWindows(for: resource, pullID: pullID)
     let isFinal = { (hasMore: Bool) in
       !hasMore && backfill.isFinal && reportsProgress

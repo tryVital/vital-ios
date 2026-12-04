@@ -192,8 +192,7 @@ public enum PermissionOutcome: Equatable, Sendable {
       .init(
         backgroundDeliveryEnabled: backgroundDeliveryEnabled,
         numberOfDaysToBackFill: numberOfDaysToBackFill,
-        logsEnabled: logsEnabled,
-        mode: .automatic
+        logsEnabled: logsEnabled
       )
     )
   }
@@ -277,56 +276,84 @@ public extension VitalHealthKitClient {
   }
 
   struct Configuration: Codable {
+    /// Deprecated: the SDK always runs in automatic mode.
     public enum DataPushMode: String, Codable {
       case manual
       case automatic
-
-      var isManual: Bool {
-        switch self {
-        case .manual:
-          return true
-        case .automatic:
-          return false
-        }
-      }
-
-      var isAutomatic: Bool {
-        return isManual == false
-      }
     }
 
     public let backgroundDeliveryEnabled: Bool
     public let numberOfDaysToBackFill: Int
     public let logsEnabled: Bool
-    public let mode: DataPushMode
     public let sleepDataAllowlist: AppAllowlist
     public let connectionPolicy: ConnectionPolicy
+
+    @available(*, deprecated, message: "The SDK always runs in automatic mode.")
+    public var mode: DataPushMode {
+      .automatic
+    }
 
     public init(
       backgroundDeliveryEnabled: Bool = false,
       numberOfDaysToBackFill: Int = 90,
       logsEnabled: Bool = true,
-      mode: DataPushMode = .automatic,
       sleepDataAllowlist: AppAllowlist = .specific(AppIdentifier.defaultsleepDataAllowlist),
       connectionPolicy: ConnectionPolicy = .autoConnect
     ) {
       self.backgroundDeliveryEnabled = backgroundDeliveryEnabled
       self.numberOfDaysToBackFill = min(numberOfDaysToBackFill, 1095)
       self.logsEnabled = logsEnabled
-      self.mode = mode
       self.sleepDataAllowlist = sleepDataAllowlist
       self.connectionPolicy = connectionPolicy
     }
 
+    @available(*, deprecated, message: "The SDK always runs in automatic mode. `mode` is ignored.")
+    public init(
+      backgroundDeliveryEnabled: Bool = false,
+      numberOfDaysToBackFill: Int = 90,
+      logsEnabled: Bool = true,
+      mode: DataPushMode,
+      sleepDataAllowlist: AppAllowlist = .specific(AppIdentifier.defaultsleepDataAllowlist),
+      connectionPolicy: ConnectionPolicy = .autoConnect
+    ) {
+      self.init(
+        backgroundDeliveryEnabled: backgroundDeliveryEnabled,
+        numberOfDaysToBackFill: numberOfDaysToBackFill,
+        logsEnabled: logsEnabled,
+        sleepDataAllowlist: sleepDataAllowlist,
+        connectionPolicy: connectionPolicy
+      )
+    }
+
+    enum CodingKeys: String, CodingKey {
+      case backgroundDeliveryEnabled
+      case numberOfDaysToBackFill
+      case logsEnabled
+      case mode
+      case sleepDataAllowlist
+      case connectionPolicy
+    }
+
+    /// A stored `mode` is ignored: configurations saved in manual mode run in automatic mode.
     public init(from decoder: any Decoder) throws {
       let container = try decoder.container(keyedBy: CodingKeys.self)
       self.backgroundDeliveryEnabled = try container.decode(Bool.self, forKey: .backgroundDeliveryEnabled)
       self.numberOfDaysToBackFill = try container.decode(Int.self, forKey: .numberOfDaysToBackFill)
       self.logsEnabled = try container.decode(Bool.self, forKey: .logsEnabled)
-      self.mode = try container.decode(DataPushMode.self, forKey: .mode)
       self.sleepDataAllowlist = try container.decodeIfPresent(AppAllowlist.self, forKey: .sleepDataAllowlist)
       ?? .specific(AppIdentifier.defaultsleepDataAllowlist)
       self.connectionPolicy = try container.decodeIfPresent(ConnectionPolicy.self, forKey: .connectionPolicy) ?? .autoConnect
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+      var container = encoder.container(keyedBy: CodingKeys.self)
+      try container.encode(backgroundDeliveryEnabled, forKey: .backgroundDeliveryEnabled)
+      try container.encode(numberOfDaysToBackFill, forKey: .numberOfDaysToBackFill)
+      try container.encode(logsEnabled, forKey: .logsEnabled)
+      // Older SDKs require `mode` to decode the configuration.
+      try container.encode(DataPushMode.automatic, forKey: .mode)
+      try container.encode(sleepDataAllowlist, forKey: .sleepDataAllowlist)
+      try container.encode(connectionPolicy, forKey: .connectionPolicy)
     }
   }
 
@@ -984,7 +1011,7 @@ extension VitalHealthKitClient {
 
       reportingInterval: backendState.reportingInterval ?? previousState?.reportingInterval,
       params: backendState.healthKitParams ?? UserSDKHealthKitParams.default,
-      sampleQueryHistory: previousState?.sampleQueryHistory ?? configuration.mode.isAutomatic
+      sampleQueryHistory: previousState?.sampleQueryHistory ?? true
     )
 
     try storage.setLocalSyncState(state)

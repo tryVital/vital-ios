@@ -129,4 +129,18 @@ class VitalHealthKitClientTests: XCTestCase {
     execution.expire()
     XCTAssertEqual(cancellationCount.value, 0)
   }
+
+  func testConfigurationSavedInManualModeRunsInAutomaticMode() throws {
+    let saved = Data("""
+    {"backgroundDeliveryEnabled": true, "numberOfDaysToBackFill": 30, "logsEnabled": false, "mode": "manual"}
+    """.utf8)
+    let configuration = try JSONDecoder().decode(VitalHealthKitClient.Configuration.self, from: saved)
+    XCTAssertTrue(configuration.backgroundDeliveryEnabled)
+    XCTAssertEqual(configuration.numberOfDaysToBackFill, 30)
+
+    // Older SDKs require `mode` to decode the configuration.
+    let encoded = try JSONEncoder().encode(configuration)
+    let json = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+    XCTAssertEqual(json["mode"] as? String, "automatic")
+  }
 }

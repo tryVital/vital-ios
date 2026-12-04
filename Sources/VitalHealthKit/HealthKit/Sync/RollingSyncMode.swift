@@ -98,8 +98,7 @@ struct RollingSyncMode: SyncMode {
     // Wait until workout sync has ended so stream extraction can pass prioritization.
     guard
       resource.wrapped == .workout,
-      state.params.workoutStream,
-      configuration.mode.isAutomatic
+      state.params.workoutStream
     else {
       return
     }
