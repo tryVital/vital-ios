@@ -556,7 +556,7 @@ extension VitalClientProtocol {
     } sdkStateSync: { _ in
       fatalError()
     } sdkStartHistoricalStage: { _ in
-      return nil
+      return UUID()
     } deregisterProvider: { _ in
       fatalError()
     }

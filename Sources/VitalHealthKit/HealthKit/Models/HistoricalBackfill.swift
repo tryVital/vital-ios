@@ -13,7 +13,7 @@ struct HistoricalBackfill: Codable {
   var windowEnd: Date
   var completed = false
   var failedAttempts = 0
-  var isRegistered = false
+  /// The backend pull this backfill reports to. `nil` until the backend tracks it.
   var pullID: UUID? = nil
 
   var calendar: Calendar {
@@ -79,6 +79,17 @@ struct HistoricalBackfill: Codable {
     )
   }
 
+  /// Workout streams upload to the workouts endpoint, so they report to the workouts pull
+  /// and must register it with the same range.
+  static func pullResource(for resource: VitalResource) -> VitalResource {
+    switch resource {
+    case .workoutStream:
+      return .workout
+    default:
+      return resource
+    }
+  }
+
   mutating func advance() {
     failedAttempts = 0
     if isFinal {
@@ -125,7 +136,6 @@ extension HistoricalBackfill {
     windowEnd = try container.decode(Date.self, forKey: .windowEnd)
     completed = try container.decode(Bool.self, forKey: .completed)
     failedAttempts = try container.decodeIfPresent(Int.self, forKey: .failedAttempts) ?? 0
-    isRegistered = try container.decodeIfPresent(Bool.self, forKey: .isRegistered) ?? false
     pullID = try container.decodeIfPresent(UUID.self, forKey: .pullID)
   }
 }

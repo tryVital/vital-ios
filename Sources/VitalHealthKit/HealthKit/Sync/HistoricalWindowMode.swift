@@ -24,26 +24,37 @@ struct HistoricalWindowMode: SyncMode {
     var window = try currentWindow(for: resource)
     let state = try await client.getLocalSyncState(syncID: syncID)
 
-    if !window.isRegistered {
-      let query = backfill.historyStart ..< backfill.historyEnd
-      let pullID = try await client.beginHistoricalStage(resource, query: query)
+    // Without a pull ID the backend is not tracking this backfill yet,
+    // e.g. the connection was paused when we last registered. Try again.
+    if window.pullID == nil {
+      let pullResource = HistoricalBackfill.pullResource(for: resource.wrapped)
+      let pullID = try await client.beginHistoricalStage(
+        pullResource.backfillType,
+        query: backfill.historyStart ..< backfill.historyEnd
+      )
       window = try currentWindow(for: resource)
-      window.isRegistered = true
       window.pullID = pullID
       try client.storage.setHistoricalBackfill(window, for: resource)
     }
+
+    let pullID = window.pullID
 
     let upload = UploadPolicy(
       stage: .historical(start: backfill.historyStart, end: backfill.historyEnd),
       timeZone: TimeZone(identifier: backfill.timeZone),
       emptyPayload: emptyPayload(for: resource.wrapped, workoutStream: state.params.workoutStream),
       failFast: true,
-      historicalPullID: window.pullID,
+      historicalPullID: pullID,
       isFinal: { hasMore in
         !hasMore && backfill.isFinal && reportsProgress
       },
       prioritizedWindow: { hasMore in
-        backfill.prioritizedWindow(done: !hasMore, reportsProgress: reportsProgress)
+        // The backend rejects a progress marker that no tracked pull can own.
+        guard pullID != nil else {
+          return nil
+        }
+
+        return backfill.prioritizedWindow(done: !hasMore, reportsProgress: reportsProgress)
       }
     )
 

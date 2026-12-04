@@ -226,8 +226,7 @@ final class HistoricalBackfillCoordinator {
           continue
         }
 
-        // Workout streams use the same historical range as workout summaries.
-        let historyResource = resource.wrapped == .workoutStream ? .workout : resource.wrapped
+        let historyResource = HistoricalBackfill.pullResource(for: resource.wrapped)
         let historyStart = state.historicalStartDate(for: historyResource)
         let historyEnd = state.historicalEndDate
         guard historyStart < historyEnd else {
@@ -313,7 +312,6 @@ final class HistoricalBackfillCoordinator {
       // The backend no longer tracks our pull. This is transient:
       // clear the registration so the next attempt registers a new pull.
       if requiresHistoricalRegistration(error) {
-        window.isRegistered = false
         window.pullID = nil
         try storage.setHistoricalBackfill(window, for: resource)
         continue
