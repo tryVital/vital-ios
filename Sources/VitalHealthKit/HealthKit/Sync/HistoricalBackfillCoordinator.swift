@@ -290,6 +290,16 @@ final class HistoricalBackfillCoordinator {
         && state.params.workoutStream
         && resources.contains(VitalHealthKitStore.remapResource(.workoutStream))
       let mode = HistoricalWindowMode(client: client, backfill: before, reportsProgress: !waitsForStreams)
+
+      // A skipped window only retries its report, never its read.
+      if let failure = before.skippedFailure {
+        if try await !closeSkippedWindow(resource, failure: failure, mode: mode, tags: tags) {
+          excludeFailedResource(resource)
+        }
+
+        continue
+      }
+
       let outcome = await client.run(resource, tags, mode: mode)
 
       let after = try storage.historicalBackfill(for: resource)
@@ -324,15 +334,59 @@ final class HistoricalBackfillCoordinator {
       window.failedAttempts += 1
       if window.failedAttempts < 3 {
         try storage.setHistoricalBackfill(window, for: resource)
-      } else {
-        let syncID = mode.syncID(for: resource, tags: tags)
-        let context = "Skipping historical window \(window.query) after three irrecoverable failures"
-        let progressStore = SyncProgressStore.shared
-        progressStore.recordError(syncID, error, context: context)
-        progressStore.flush()
-        try mode.checkpoint(resource)
+        continue
       }
+
+      let syncID = mode.syncID(for: resource, tags: tags)
+      let context = "Skipping historical window \(window.query) after three irrecoverable failures"
+      let progressStore = SyncProgressStore.shared
+      progressStore.recordError(syncID, error, context: context)
+      progressStore.flush()
+
+      let failure = windowFailure(error)
+      window.skippedFailure = failure
+      try storage.setHistoricalBackfill(window, for: resource)
+      _ = try await closeSkippedWindow(resource, failure: failure, mode: mode, tags: tags)
     }
+  }
+
+  /// Sends the skipped window's `failed_window` report. Returns whether the window advanced.
+  /// A failed report leaves the window skipped, to be reported again at the next opportunity.
+  private func closeSkippedWindow(
+    _ resource: RemappedVitalResource,
+    failure: WindowFailure,
+    mode: HistoricalWindowMode,
+    tags: Set<SyncContextTag>
+  ) async throws -> Bool {
+    do {
+      try await mode.closeSkippedWindow(resource, failure: failure)
+      return true
+    } catch is CancellationError {
+      return false
+    } catch {
+      if requiresHistoricalRegistration(error) {
+        try mode.forgetPullID(for: resource)
+      }
+
+      let syncID = mode.syncID(for: resource, tags: tags)
+      SyncProgressStore.shared.recordError(syncID, error, context: "Reporting skipped historical window")
+      return false
+    }
+  }
+
+  /// Only irrecoverable failures (see `isIrrecoverableWindowFailure`) reach here,
+  /// and the backend accepts only their `error_type` values.
+  private func windowFailure(_ error: Error) -> WindowFailure {
+    let errorType: String
+    if let error = error as? NetworkError {
+      errorType = "http_\(error.statusCode)"
+    } else if error is EncodingError {
+      errorType = "encoding"
+    } else {
+      errorType = "healthkit_invalid_argument"
+    }
+
+    return WindowFailure(errorType: errorType, errorDetails: String(describing: error))
   }
 
   private func requiresHistoricalRegistration(_ error: Error) -> Bool {

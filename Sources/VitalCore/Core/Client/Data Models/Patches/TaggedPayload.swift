@@ -3,6 +3,7 @@ import Foundation
 public struct TaggedPayload: Encodable {
   public let prioritizedWindow: SDKPrioritizedWindow?
   public let historicalPullID: UUID?
+  public let failedWindow: SDKFailedWindow?
   public let stage: String
   public let startDate: Date?
   public let endDate: Date?
@@ -14,6 +15,7 @@ public struct TaggedPayload: Encodable {
   enum CodingKeys: String, CodingKey {
     case prioritizedWindow
     case historicalPullID = "historical_pull_id"
+    case failedWindow
     case stage
     case startDate
     case endDate
@@ -30,10 +32,12 @@ public struct TaggedPayload: Encodable {
     data: VitalAnyEncodable,
     isFinalChunk: Bool = true,
     prioritizedWindow: SDKPrioritizedWindow? = nil,
-    historicalPullID: UUID? = nil
+    historicalPullID: UUID? = nil,
+    failedWindow: SDKFailedWindow? = nil
   ) {
     self.prioritizedWindow = prioritizedWindow
     self.historicalPullID = historicalPullID
+    self.failedWindow = failedWindow
     self.provider = provider
     self.data = data
     self.timeZone = timeZone.identifier
@@ -91,5 +95,27 @@ public struct SDKPrioritizedWindow: Encodable {
     self.startDate = startDate
     self.endDate = endDate
     self.done = done
+  }
+}
+
+/// A historical window the SDK skipped after irrecoverable failures.
+/// The backend marks the historical pull as failed.
+public struct SDKFailedWindow: Encodable, Equatable {
+  public static let maxErrorDetailsLength = 1024
+
+  public let startDate: Date
+  public let endDate: Date
+  public let errorType: String
+  public let errorDetails: String
+
+  public init(startDate: Date, endDate: Date, errorType: String, errorDetails: String) {
+    self.startDate = startDate
+    self.endDate = endDate
+    self.errorType = errorType
+
+    // The backend counts Unicode code points.
+    var scalars = String.UnicodeScalarView()
+    scalars.append(contentsOf: errorDetails.unicodeScalars.prefix(Self.maxErrorDetailsLength))
+    self.errorDetails = String(scalars)
   }
 }

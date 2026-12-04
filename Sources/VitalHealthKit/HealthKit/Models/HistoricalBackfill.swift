@@ -14,6 +14,9 @@ struct HistoricalBackfill: Codable {
   var windowEnd: Date
   var completed = false
   var failedAttempts = 0
+  /// Set when the window was skipped after irrecoverable failures but not yet reported.
+  /// The window only advances after its `failed_window` upload succeeds.
+  var skippedFailure: WindowFailure? = nil
 
   var calendar: Calendar {
     var calendar = Calendar(identifier: .gregorian)
@@ -102,6 +105,7 @@ struct HistoricalBackfill: Codable {
 
   mutating func advance() {
     failedAttempts = 0
+    skippedFailure = nil
     if isFinal {
       completed = true
     } else {
@@ -146,6 +150,7 @@ extension HistoricalBackfill {
     windowEnd = try container.decode(Date.self, forKey: .windowEnd)
     completed = try container.decode(Bool.self, forKey: .completed)
     failedAttempts = try container.decodeIfPresent(Int.self, forKey: .failedAttempts) ?? 0
+    skippedFailure = try container.decodeIfPresent(WindowFailure.self, forKey: .skippedFailure)
   }
 }
 
@@ -194,4 +199,10 @@ struct HistoricalPull: Codable, Equatable {
       bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
     ))
   }
+}
+
+/// Why a historical window was skipped, as reported in `failed_window`.
+struct WindowFailure: Codable, Equatable {
+  let errorType: String
+  let errorDetails: String
 }

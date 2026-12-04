@@ -97,6 +97,145 @@ struct HistoricalWindowMode: SyncMode {
     try client.storage.setHistoricalPull(pull, for: backfillType)
   }
 
+  /// Reports this window as skipped with a `failed_window` upload, then advances past it.
+  ///
+  /// The upload carries any progress marker the window owed, so the backend can still settle
+  /// the pull, which it marks as failed. Throws, without advancing, if the upload fails.
+  func closeSkippedWindow(_ resource: RemappedVitalResource, failure: WindowFailure) async throws {
+    _ = try currentWindow(for: resource)
+    let pullID = try await registeredPullID(for: resource)
+
+    if let payload = Self.emptyHistoricalPayload(for: resource.wrapped) {
+      let prioritizedWindow: SDKPrioritizedWindow?
+      if pullID == nil {
+        prioritizedWindow = nil
+      } else {
+        prioritizedWindow = backfill.prioritizedWindow(done: true, reportsProgress: reportsProgress)
+      }
+
+      let failedWindow = SDKFailedWindow(
+        startDate: backfill.windowStart,
+        endDate: backfill.windowEnd,
+        errorType: failure.errorType,
+        errorDetails: failure.errorDetails
+      )
+
+      try await client.vitalClient.postFailedWindow(
+        payload,
+        .historical(start: backfill.historyStart, end: backfill.historyEnd),
+        TimeZone(identifier: backfill.timeZone) ?? .current,
+        backfill.isFinal && reportsProgress,
+        prioritizedWindow,
+        pullID,
+        failedWindow
+      )
+    }
+
+    // The stream worklist is drained across windows, so the workouts that failed this window
+    // would fail every later one. Their streams are reported lost with this window.
+    if resource.wrapped == .workoutStream {
+      let worklist = WorkoutStreamWorklistStore.shared
+      let lost = await worklist.snapshot(lane: .history).map(\.id)
+      await worklist.remove(lost, lane: .history)
+    }
+
+    try checkpoint(resource)
+  }
+
+  /// An empty upload to the endpoint that the resource's history uploads to.
+  static func emptyHistoricalPayload(for resource: VitalResource) -> ProcessedResourceData? {
+    switch resource {
+    case .profile:
+      return nil
+    case .body:
+      return .summary(.body(BodyPatch(timeZones: [:])))
+    case .activity:
+      return .summary(.activity(ActivityPatch(activities: [])))
+    case .sleep:
+      return .summary(.sleep(SleepPatch(sleep: [])))
+    case .workout:
+      return .summary(.workout(WorkoutPatch(workouts: [])))
+    case .workoutStream:
+      return .summary(.workoutStream(WorkoutStreamPatch(workouts: [])))
+    case .menstrualCycle:
+      return .summary(.menstrualCycle(MenstrualCyclePatch(cycles: [])))
+    case .meal:
+      return .summary(.meal(MealPatch(meals: [])))
+    case .electrocardiogram:
+      return .summary(.electrocardiogram([]))
+    case .vitals(.bloodOxygen):
+      return .timeSeries(.bloodOxygen([]))
+    case .vitals(.bloodPressure):
+      return .timeSeries(.bloodPressure([]))
+    case .vitals(.glucose):
+      return .timeSeries(.glucose([]))
+    case .vitals(.heartRate):
+      return .timeSeries(.heartRate([]))
+    case .vitals(.heartRateVariability):
+      return .timeSeries(.heartRateVariability([]))
+    case .vitals(.mindfulSession):
+      return .timeSeries(.mindfulSession([]))
+    case .vitals(.temperature):
+      return .timeSeries(.temperature([]))
+    case .vitals(.respiratoryRate):
+      return .timeSeries(.respiratoryRate([]))
+    case .nutrition(.water):
+      return .timeSeries(.nutrition(.water([])))
+    case .nutrition(.caffeine):
+      return .timeSeries(.nutrition(.caffeine([])))
+    case .individual(.activeEnergyBurned):
+      return .timeSeries(.caloriesActive([]))
+    case .individual(.basalEnergyBurned):
+      return .timeSeries(.caloriesBasal([]))
+    case .individual(.steps):
+      return .timeSeries(.steps([]))
+    case .individual(.distance):
+      return .timeSeries(.distance([]))
+    case .individual(.floorsClimbed):
+      return .timeSeries(.floorsClimbed([]))
+    case .individual(.vo2Max):
+      return .timeSeries(.vo2Max([]))
+    case .individual(.wheelchairPush):
+      return .timeSeries(.wheelchairPush([]))
+    case .individual(.exerciseTime), .individual(.weight), .individual(.bodyFat),
+        .individual(.bodyMassIndex), .individual(.waistCircumference), .individual(.leanBodyMass):
+      // Remapped into `.activity` or `.body` before syncing.
+      return nil
+    case .afibBurden:
+      return .timeSeries(.afibBurden([]))
+    case .heartRateAlert:
+      return .timeSeries(.heartRateAlert([]))
+    case .standHour:
+      return .timeSeries(.standHour([]))
+    case .standDuration:
+      return .timeSeries(.standDuration([]))
+    case .sleepApneaAlert:
+      return .timeSeries(.sleepApneaAlert([]))
+    case .sleepBreathingDisturbance:
+      return .timeSeries(.sleepBreathingDisturbance([]))
+    case .forcedExpiratoryVolume1:
+      return .timeSeries(.forcedExpiratoryVolume1([]))
+    case .forcedVitalCapacity:
+      return .timeSeries(.forcedVitalCapacity([]))
+    case .peakExpiratoryFlowRate:
+      return .timeSeries(.peakExpiratoryFlowRate([]))
+    case .inhalerUsage:
+      return .timeSeries(.inhalerUsage([]))
+    case .fall:
+      return .timeSeries(.fall([]))
+    case .uvExposure:
+      return .timeSeries(.uvExposure([]))
+    case .daylightExposure:
+      return .timeSeries(.daylightExposure([]))
+    case .handwashing:
+      return .timeSeries(.handwashing([]))
+    case .basalBodyTemperature:
+      return .timeSeries(.basalBodyTemperature([]))
+    case .heartRateRecoveryOneMinute:
+      return .timeSeries(.heartRateRecoveryOneMinute([]))
+    }
+  }
+
   // Empty aggregate queries still need an upload to mark historical progress.
   private func emptyPayload(for resource: VitalResource, workoutStream: Bool) -> ProcessedResourceData? {
     switch resource {
