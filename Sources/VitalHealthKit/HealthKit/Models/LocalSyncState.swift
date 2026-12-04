@@ -45,6 +45,7 @@ internal struct LocalSyncState: Codable {
 
   let expiresAt: Date
   let reportingInterval: Double?
+  let backgroundSyncFrequency: BackgroundSyncFrequency?
 
   var params: UserSDKHealthKitParams
 
@@ -59,7 +60,8 @@ internal struct LocalSyncState: Codable {
     expiresAt: Date,
     reportingInterval: Double?,
     params: UserSDKHealthKitParams,
-    sampleQueryHistory: Bool = false
+    sampleQueryHistory: Bool = false,
+    backgroundSyncFrequency: BackgroundSyncFrequency? = nil
   ) {
     self.status = status
     self.historicalStageAnchor = historicalStageAnchor
@@ -72,6 +74,7 @@ internal struct LocalSyncState: Codable {
     self.reportingInterval = reportingInterval
     self.params = params
     self.sampleQueryHistory = sampleQueryHistory
+    self.backgroundSyncFrequency = backgroundSyncFrequency
   }
 
   init(from decoder: any Decoder) throws {
@@ -86,6 +89,8 @@ internal struct LocalSyncState: Codable {
     self.perDeviceActivityTS = try container.decode(Bool.self, forKey: .perDeviceActivityTS)
     self.expiresAt = try container.decode(Date.self, forKey: .expiresAt)
     self.reportingInterval = try container.decodeIfPresent(Double.self, forKey: .reportingInterval)
+    self.backgroundSyncFrequency = try container.decodeIfPresent(String.self, forKey: .backgroundSyncFrequency)
+      .flatMap(BackgroundSyncFrequency.init(rawValue:))
     self.params = try container.decodeIfPresent(UserSDKHealthKitParams.self, forKey: .params) ?? UserSDKHealthKitParams.default
   }
 

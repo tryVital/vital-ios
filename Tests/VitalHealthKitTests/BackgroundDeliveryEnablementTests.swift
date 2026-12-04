@@ -8,6 +8,7 @@ import UIKit
 final class BackgroundDeliveryEnablementTests: XCTestCase {
   private let stepCount = HKQuantityType.quantityType(forIdentifier: .stepCount)!
   private let heartRate = HKQuantityType.quantityType(forIdentifier: .heartRate)!
+  private let glucose = HKQuantityType.quantityType(forIdentifier: .bloodGlucose)!
 
   func testFailureIsRecordedUntilALaterAttemptSucceeds() {
     let enablement = BackgroundDeliveryEnablement()
@@ -42,77 +43,78 @@ final class BackgroundDeliveryEnablementTests: XCTestCase {
     XCTAssertEqual(enablement.failures, [])
   }
 
-  func testClientRetriesOnlyFailedSampleTypes() {
-    let attempts = EnablementAttempts(failingOnce: stepCount)
-    let client = makeClient(attempts: attempts)
+  // Retries go through the background delivery refresh, which registers each type at its
+  // configured frequency, so these tests drive it through `checkBackgroundUpdates`.
 
-    client.enableBackgroundDelivery(for: [stepCount, heartRate])
-    XCTAssertEqual(client.backgroundDeliveryEnablement.failures, [stepCount])
+  func testClientRetriesOnlyFailedSampleTypes() async throws {
+    let attempts = EnablementAttempts(failingOnce: glucose)
+    let client = try await makeConfiguredClient(attempts: attempts)
+    await waitUntil { client.backgroundDeliveryEnablement.failures == [self.glucose] }
 
     client.retryFailedBackgroundDeliveryEnablement()
+    await waitUntil { attempts.count(for: self.glucose) == 2 && client.backgroundDeliveryEnablement.failures.isEmpty }
     XCTAssertEqual(client.backgroundDeliveryEnablement.failures, [])
-    XCTAssertEqual(attempts.count(for: stepCount), 2)
+    XCTAssertEqual(attempts.count(for: glucose), 2)
     XCTAssertEqual(attempts.count(for: heartRate), 1)
 
     // Nothing left to retry.
     client.retryFailedBackgroundDeliveryEnablement()
-    XCTAssertEqual(attempts.count(for: stepCount), 2)
+    try await Task.sleep(nanoseconds: 300_000_000)
+    XCTAssertEqual(attempts.count(for: glucose), 2)
   }
 
-  func testErrorIsAFailureEvenIfReportedAsSuccess() {
-    var store = VitalHealthKitStore.debug
+  func testErrorIsAFailureEvenIfReportedAsSuccess() async throws {
+    var store = makeStore(authorized: AuthorizedTypes([heartRate, glucose]))
     store.enableBackgroundDelivery = { _, _, completion in
       completion(true, NSError(domain: "test", code: 1))
     }
-    let client = VitalHealthKitClient(configuration: .init(value: .init()), store: store, storage: .init(storage: .debug))
+    let client = try await makeConfiguredClient(store: store)
 
-    client.enableBackgroundDelivery(for: [stepCount])
-    XCTAssertEqual(client.backgroundDeliveryEnablement.failures, [stepCount])
+    await waitUntil { client.backgroundDeliveryEnablement.failures.count == 2 }
+    XCTAssertEqual(client.backgroundDeliveryEnablement.failures, [heartRate, glucose])
   }
 
-  func testRetryDoesNothingWhenBackgroundDeliveryIsOff() {
-    let attempts = EnablementAttempts(failingOnce: stepCount)
-    let client = makeClient(attempts: attempts)
-
-    client.enableBackgroundDelivery(for: [stepCount])
+  func testRetryDoesNothingWhenBackgroundDeliveryIsOff() async throws {
+    let attempts = EnablementAttempts(failingOnce: glucose)
+    let client = try await makeConfiguredClient(attempts: attempts)
+    await waitUntil { client.backgroundDeliveryEnablement.failures == [self.glucose] }
     client.backgroundDeliveryEnabled.set(value: false)
 
     client.retryFailedBackgroundDeliveryEnablement()
-    XCTAssertEqual(attempts.count(for: stepCount), 1)
+    try await Task.sleep(nanoseconds: 300_000_000)
+    XCTAssertEqual(attempts.count(for: glucose), 1)
   }
 
-  func testReconfiguringForgetsFailuresOfPreviousSampleTypes() {
-    let attempts = EnablementAttempts(failingOnce: stepCount)
-    let client = makeClient(attempts: attempts)
+  func testReconfiguringForgetsFailuresOfPreviousSampleTypes() async throws {
+    let attempts = EnablementAttempts(failingOnce: glucose)
+    let authorized = AuthorizedTypes([heartRate, glucose])
+    let client = try await makeConfiguredClient(attempts: attempts, authorized: authorized)
+    await waitUntil { client.backgroundDeliveryEnablement.failures == [self.glucose] }
 
-    client.enableBackgroundDelivery(for: [stepCount])
-    XCTAssertEqual(client.backgroundDeliveryEnablement.failures, [stepCount])
-
-    // Step count is no longer observed.
-    client.enableBackgroundDeliveryAfresh(for: [heartRate])
+    // Glucose is no longer observed.
+    authorized.set([heartRate])
+    try await client.checkBackgroundUpdates(isBackgroundEnabled: true)
     XCTAssertEqual(client.backgroundDeliveryEnablement.failures, [])
 
     client.retryFailedBackgroundDeliveryEnablement()
-    XCTAssertEqual(attempts.count(for: stepCount), 1)
+    try await Task.sleep(nanoseconds: 300_000_000)
+    XCTAssertEqual(attempts.count(for: glucose), 1)
   }
 
-  func testSignOutForgetsFailuresBeforeDisablingDelivery() async {
-    let attempts = EnablementAttempts(failingOnce: stepCount)
+  func testSignOutForgetsFailuresBeforeDisablingDelivery() async throws {
+    let attempts = EnablementAttempts(failingOnce: glucose)
     let failuresWhenDisabling = FailuresSnapshot()
-    var store = VitalHealthKitStore.debug
+    var store = makeStore(authorized: AuthorizedTypes([heartRate, glucose]))
     store.enableBackgroundDelivery = { type, _, completion in
       completion(attempts.attempt(type), nil)
     }
-    store.disableBackgroundDelivery = {
+    store.disableAllBackgroundDelivery = {
       failuresWhenDisabling.capture()
     }
 
-    let client = VitalHealthKitClient(configuration: .init(value: .init()), store: store, storage: .init(storage: .debug))
-    client.backgroundDeliveryEnabled.set(value: true)
+    let client = try await makeConfiguredClient(store: store)
     failuresWhenDisabling.enablement = client.backgroundDeliveryEnablement
-
-    client.enableBackgroundDelivery(for: [stepCount])
-    XCTAssertEqual(client.backgroundDeliveryEnablement.failures, [stepCount])
+    await waitUntil { client.backgroundDeliveryEnablement.failures == [self.glucose] }
 
     await client.resetAutoSync()
 
@@ -121,29 +123,93 @@ final class BackgroundDeliveryEnablementTests: XCTestCase {
     XCTAssertEqual(client.backgroundDeliveryEnablement.failures, [])
   }
 
-  func testProtectedDataBecomingAvailableRetries() {
-    let attempts = EnablementAttempts(failingOnce: stepCount)
-    let client = makeClient(attempts: attempts)
+  func testProtectedDataBecomingAvailableRetries() async throws {
+    let attempts = EnablementAttempts(failingOnce: glucose)
+    let client = try await makeConfiguredClient(attempts: attempts)
     let notificationCenter = NotificationCenter()
     client.retryBackgroundDeliveryEnablementOnUnlock(notificationCenter: notificationCenter)
+    await waitUntil { client.backgroundDeliveryEnablement.failures == [self.glucose] }
 
-    client.enableBackgroundDelivery(for: [stepCount])
     notificationCenter.post(name: UIApplication.protectedDataDidBecomeAvailableNotification, object: nil)
 
-    XCTAssertEqual(attempts.count(for: stepCount), 2)
+    await waitUntil { attempts.count(for: self.glucose) == 2 && client.backgroundDeliveryEnablement.failures.isEmpty }
+    XCTAssertEqual(attempts.count(for: glucose), 2)
     XCTAssertEqual(client.backgroundDeliveryEnablement.failures, [])
   }
 
-  private func makeClient(attempts: EnablementAttempts) -> VitalHealthKitClient {
+  private func makeStore(authorized: AuthorizedTypes) -> VitalHealthKitStore {
     var store = VitalHealthKitStore.debug
-    store.enableBackgroundDelivery = { type, _, completion in
-      let succeeded = attempts.attempt(type)
-      completion(succeeded, nil)
+    store.authorizationState = { _ in
+      let types = authorized.value
+      var resources: [VitalResource: Bool] = [:]
+      if types.contains(self.heartRate) { resources[.vitals(.heartRate)] = true }
+      if types.contains(self.glucose) { resources[.vitals(.glucose)] = true }
+      return (resources, [:], Set(types))
     }
+    return store
+  }
 
-    let client = VitalHealthKitClient(configuration: .init(value: .init()), store: store, storage: .init(storage: .debug))
+  private func makeConfiguredClient(
+    attempts: EnablementAttempts,
+    authorized: AuthorizedTypes? = nil
+  ) async throws -> VitalHealthKitClient {
+    var store = makeStore(authorized: authorized ?? AuthorizedTypes([heartRate, glucose]))
+    store.enableBackgroundDelivery = { type, _, completion in
+      completion(attempts.attempt(type), nil)
+    }
+    return try await makeConfiguredClient(store: store)
+  }
+
+  private func makeConfiguredClient(store: VitalHealthKitStore) async throws -> VitalHealthKitClient {
+    let storage = VitalHealthKitStorage(storage: .debug)
+    let params = UserSDKHealthKitParams(
+      queryChunkSizesBackground: .init(
+        timeseries: 2500, electrocardiogram: 1, workout: 1, sleep: 0, activityTimeseries: 2500
+      ),
+      queryChunkSizesForeground: .init(
+        timeseries: 10000, electrocardiogram: 4, workout: 5, sleep: 0, activityTimeseries: 10000
+      ),
+      workoutStream: true,
+      workoutHeartRate: true
+    )
+    try storage.setLocalSyncState(LocalSyncState(
+      status: .active, historicalStageAnchor: Date(), defaultDaysToBackfill: 90,
+      teamDataPullPreferences: nil, ingestionStart: .distantPast, ingestionEnd: nil,
+      perDeviceActivityTS: false, expiresAt: .distantFuture, reportingInterval: nil,
+      params: params, backgroundSyncFrequency: nil
+    ))
+
+    let client = VitalHealthKitClient(
+      configuration: .init(value: .init(backgroundDeliveryEnabled: true, connectionPolicy: .explicit)),
+      store: store, storage: storage, vitalClient: .debug
+    )
     client.backgroundDeliveryEnabled.set(value: true)
+    try await client.checkBackgroundUpdates(isBackgroundEnabled: true)
     return client
+  }
+
+  private func waitUntil(_ condition: @escaping () -> Bool) async {
+    let deadline = Date().addingTimeInterval(5)
+    while !condition() && Date() < deadline {
+      try? await Task.sleep(nanoseconds: 10_000_000)
+    }
+  }
+}
+
+private final class AuthorizedTypes: @unchecked Sendable {
+  private let lock = NSLock()
+  private var types: [HKSampleType]
+
+  init(_ types: [HKSampleType]) {
+    self.types = types
+  }
+
+  var value: [HKSampleType] {
+    lock.withLock { types }
+  }
+
+  func set(_ types: [HKSampleType]) {
+    lock.withLock { self.types = types }
   }
 }
 
