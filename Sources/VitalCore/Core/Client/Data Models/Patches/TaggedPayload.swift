@@ -1,9 +1,9 @@
 import Foundation
 
 public struct TaggedPayload: Encodable {
-  public let prioritizedWindow: SDKPrioritizedWindow?
-  public let historicalPullID: UUID?
-  public let skippedWindows: [SDKSkippedWindow]?
+  @_spi(VitalSDKInternals) public let prioritizedWindow: SDKPrioritizedWindow?
+  @_spi(VitalSDKInternals) public let historicalPullID: UUID?
+  @_spi(VitalSDKInternals) public let skippedWindows: [SDKSkippedWindow]?
   public let stage: String
   public let startDate: Date?
   public let endDate: Date?
@@ -30,10 +30,30 @@ public struct TaggedPayload: Encodable {
     timeZone: TimeZone,
     provider: Provider.Slug = .manual,
     data: VitalAnyEncodable,
+    isFinalChunk: Bool = true
+  ) {
+    self.init(
+      stage: stage,
+      timeZone: timeZone,
+      provider: provider,
+      data: data,
+      isFinalChunk: isFinalChunk,
+      prioritizedWindow: nil,
+      historicalPullID: nil,
+      skippedWindows: nil
+    )
+  }
+
+  @_spi(VitalSDKInternals)
+  public init(
+    stage: Stage = .daily,
+    timeZone: TimeZone,
+    provider: Provider.Slug = .manual,
+    data: VitalAnyEncodable,
     isFinalChunk: Bool = true,
-    prioritizedWindow: SDKPrioritizedWindow? = nil,
-    historicalPullID: UUID? = nil,
-    skippedWindows: [SDKSkippedWindow]? = nil
+    prioritizedWindow: SDKPrioritizedWindow?,
+    historicalPullID: UUID?,
+    skippedWindows: [SDKSkippedWindow]?
   ) {
     self.prioritizedWindow = prioritizedWindow
     self.historicalPullID = historicalPullID
@@ -84,6 +104,7 @@ public extension TaggedPayload {
 
 
 /// Upload progress for the prioritized window, the most recent historical window.
+@_spi(VitalSDKInternals)
 public struct SDKPrioritizedWindow: Encodable {
   public let startDate: String
   public let endDate: String
@@ -100,6 +121,7 @@ public struct SDKPrioritizedWindow: Encodable {
 
 /// A historical window the SDK skipped after irrecoverable failures.
 /// Reported on the pull's final upload; the backend marks the historical pull as failed.
+@_spi(VitalSDKInternals)
 public struct SDKSkippedWindow: Codable, Equatable {
   public static let maxErrorDetailsLength = 1024
 

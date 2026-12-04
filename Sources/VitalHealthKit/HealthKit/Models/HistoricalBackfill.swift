@@ -1,5 +1,5 @@
 import Foundation
-import VitalCore
+@_spi(VitalSDKInternals) import VitalCore
 
 /// A durable historical query domain, independent of the daily HealthKit anchor.
 struct HistoricalBackfill: Codable {

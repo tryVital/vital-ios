@@ -21,10 +21,30 @@ public extension VitalClient.Summary {
     stage: TaggedPayload.Stage,
     provider: Provider.Slug,
     timeZone: TimeZone,
-    isFinalChunk: Bool = true,
-    prioritizedWindow: SDKPrioritizedWindow? = nil,
-    historicalPullID: UUID? = nil,
-    skippedWindows: [SDKSkippedWindow]? = nil
+    isFinalChunk: Bool = true
+  ) async throws -> Void {
+    try await post(
+      summaryData,
+      stage: stage,
+      provider: provider,
+      timeZone: timeZone,
+      isFinalChunk: isFinalChunk,
+      prioritizedWindow: nil,
+      historicalPullID: nil,
+      skippedWindows: nil
+    )
+  }
+
+  @_spi(VitalSDKInternals)
+  func post(
+    _ summaryData: SummaryData,
+    stage: TaggedPayload.Stage,
+    provider: Provider.Slug,
+    timeZone: TimeZone,
+    isFinalChunk: Bool,
+    prioritizedWindow: SDKPrioritizedWindow?,
+    historicalPullID: UUID?,
+    skippedWindows: [SDKSkippedWindow]?
   ) async throws -> Void {
     let userId = try await self.client.getUserId()
     let configuration = await self.client.configuration.get()

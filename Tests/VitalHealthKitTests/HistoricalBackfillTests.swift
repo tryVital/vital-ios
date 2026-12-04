@@ -103,7 +103,8 @@ final class HistoricalBackfillTests: XCTestCase {
       data: VitalAnyEncodable([Int]()),
       isFinalChunk: false,
       prioritizedWindow: prioritizedWindow,
-      historicalPullID: pullID
+      historicalPullID: pullID,
+      skippedWindows: nil
     )
 
     let encoder = makeClient(environment: .sandbox(.us)).configuration.encoder
@@ -1651,6 +1652,8 @@ final class HistoricalBackfillTests: XCTestCase {
       stage: .historical(start: Date(timeIntervalSince1970: 0), end: Date(timeIntervalSince1970: 86_400)),
       timeZone: TimeZone(identifier: "UTC")!,
       data: VitalAnyEncodable([String]()),
+      prioritizedWindow: nil,
+      historicalPullID: nil,
       skippedWindows: [skippedWindow]
     )
     let encoder = JSONEncoder()
