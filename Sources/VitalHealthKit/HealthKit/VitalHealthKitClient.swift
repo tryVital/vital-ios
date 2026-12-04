@@ -89,6 +89,7 @@ public enum PermissionOutcome: Equatable, Sendable {
 
   let _status: PassthroughSubject<Status, Never>
   private var backgroundDeliveryTask: BackgroundDeliveryTask? = nil
+  let backgroundDeliveryEnablement = BackgroundDeliveryEnablement()
 
   private var cancellables: Set<AnyCancellable> = []
 
@@ -159,6 +160,13 @@ public enum PermissionOutcome: Equatable, Sendable {
 
     client.registerProcessingTaskHandlers()
 
+    // Enablement commonly fails when the app is launched in the background before first unlock.
+    NotificationCenter.default.publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)
+      .sink { [weak client] _ in
+        client?.retryFailedBackgroundDeliveryEnablement()
+      }
+      .store(in: &client.cancellables)
+
     AppStateTracker.shared.register { state in
       Task { @MainActor in
         client.history.appStateDidChange()
@@ -169,6 +177,7 @@ public enum PermissionOutcome: Equatable, Sendable {
         break
 
       case .foreground:
+        client.retryFailedBackgroundDeliveryEnablement()
         client.scheduleDeprioritizedResourceRetries()
 
         // Sync profile since most of the content is not observable.
@@ -397,6 +406,9 @@ extension VitalHealthKitClient {
     /// If it's already running, cancel it
     currentTask?.cancel()
 
+    // The observed sample types are about to be enabled afresh.
+    backgroundDeliveryEnablement.reset()
+
     let bundles: Set<[HKSampleType]> = Set(
       observedSampleTypes()
         .map { Set($0).intersection(state.determinedObjectTypes).compactMap { $0 as? HKSampleType } }
@@ -535,11 +547,17 @@ extension VitalHealthKitClient {
     }
   }
 
-  private func enableBackgroundDelivery(for sampleTypes: some Sequence<HKSampleType>) {
-    for sampleType in sampleTypes {
-      store.enableBackgroundDelivery(sampleType, .immediate) { success, failure in
+  func enableBackgroundDelivery(for sampleTypes: some Sequence<HKSampleType>) {
+    let enablement = backgroundDeliveryEnablement
 
-        guard failure == nil && success else {
+    for sampleType in sampleTypes {
+      let attemptID = enablement.beginAttempt(for: sampleType)
+
+      store.enableBackgroundDelivery(sampleType, .immediate) { success, failure in
+        let succeeded = failure == nil && success
+        enablement.recordResult(succeeded: succeeded, for: sampleType, attemptID: attemptID)
+
+        guard succeeded else {
           VitalLogger.healthKit.error("failed: \(sampleType.shortenedIdentifier); error = \(String(describing: failure))", source: "EnableBgDelivery")
           return
         }
@@ -547,6 +565,19 @@ extension VitalHealthKitClient {
         VitalLogger.healthKit.info("enabled: \(sampleType.shortenedIdentifier)", source: "EnableBgDelivery")
       }
     }
+  }
+
+  /// Retries background delivery enablement that failed earlier, without touching the observer
+  /// queries, which are still running.
+  func retryFailedBackgroundDeliveryEnablement() {
+    let failedSampleTypes = backgroundDeliveryEnablement.failures
+
+    guard !failedSampleTypes.isEmpty else {
+      return
+    }
+
+    VitalLogger.healthKit.info("retrying \(failedSampleTypes.count) sample types", source: "EnableBgDelivery")
+    enableBackgroundDelivery(for: failedSampleTypes)
   }
 
   // We can only register handlers once, and this must happen before the app finishes launching.
@@ -916,6 +947,7 @@ extension VitalHealthKitClient {
     VitalLogger.healthKit.info("cancelled outstanding tasks", source: "Reset")
 
     await store.disableBackgroundDelivery()
+    backgroundDeliveryEnablement.reset()
 
     // Keep the cancelled scope installed until foreground-visible state is cleared.
     await MainActor.run {
