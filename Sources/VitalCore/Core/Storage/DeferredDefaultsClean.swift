@@ -37,18 +37,17 @@ internal final class DeferredDefaultsClean: @unchecked Sendable {
       // have persisted.
       let wasAvailable = isProtectedDataAvailable()
 
+      if !wasAvailable {
+        // Recorded before clearing, so that an access racing the unlock repeats the clear.
+        do {
+          try gistStorage.set(true, for: PendingDefaultsCleanGistKey.self)
+          VitalLogger.core.info("deferred until first unlock", source: "DefaultsClean")
+        } catch let error {
+          VitalLogger.core.error("failed to record pending clean: \(error)", source: "DefaultsClean")
+        }
+      }
+
       userDefaults.removePersistentDomain(forName: suiteName)
-
-      guard !wasAvailable else {
-        return
-      }
-
-      do {
-        try gistStorage.set(true, for: PendingDefaultsCleanGistKey.self)
-        VitalLogger.core.info("deferred until first unlock", source: "DefaultsClean")
-      } catch let error {
-        VitalLogger.core.error("failed to record pending clean: \(error)", source: "DefaultsClean")
-      }
     }
   }
 

@@ -1087,8 +1087,9 @@ extension VitalHealthKitClient {
     guard backendSyncStateParkingLot.tryTo(.enable) else {
       try await backendSyncStateParkingLot.parkIfNeeded()
 
-      // Try again
-      return try await getLocalSyncState(syncID: syncID)
+      // Try again. A forced check must not settle for the state revalidated by the other caller,
+      // which may predate the caller's own change, e.g. in `connect()` or `disconnect()`.
+      return try await getLocalSyncState(syncID: syncID, forceRemoteCheck: forceRemoteCheck)
     }
 
     defer { _ = backendSyncStateParkingLot.tryTo(.disable) }
