@@ -61,6 +61,11 @@ extension VitalHealthKitClient {
     let resource = remappedResource.wrapped
     let syncID = mode.syncID(for: remappedResource, tags: tags)
 
+    // A cancelled sync, e.g. by sign-out, must not be deferred for the next user.
+    guard !Task.isCancelled else {
+      return .skipped
+    }
+
     guard isProtectedDataAvailable() else {
       // Sync state reads empty before first unlock. The sync resumes once it is available.
       VitalLogger.healthKit.info("[\(resource.logDescription)] deferred until first unlock", source: "Sync")
