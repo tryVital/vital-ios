@@ -73,7 +73,12 @@ struct RollingSyncMode: SyncMode {
     }
 
     let instruction = SyncInstruction(stage: .historical, query: query)
-    _ = try await client.beginHistoricalStage(resource.wrapped.backfillType, query: query)
+    let backfillType = resource.wrapped.backfillType
+    _ = try await client.beginHistoricalStage(
+      backfillType,
+      query: query,
+      idempotencyKey: HistoricalPull.legacyIdempotencyKey(backfillType, query: query)
+    )
 
     return (instruction, state)
   }

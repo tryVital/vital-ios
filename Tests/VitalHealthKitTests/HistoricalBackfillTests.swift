@@ -399,12 +399,14 @@ final class HistoricalBackfillTests: XCTestCase {
 
     var trackedID: UUID? = nil
     var registrations = 0
+    var keys: [UUID] = []
     var markers: [SDKPrioritizedWindow?] = []
     var uploadIDs: [UUID?] = []
     var failUpload = true
     var backend = VitalClientProtocol.debug
-    backend.sdkStartHistoricalStage = { _ in
+    backend.sdkStartHistoricalStage = { body in
       registrations += 1
+      keys.append(body.idempotencyKey)
       return trackedID
     }
     backend.post = { _, _, _, _, _, prioritizedWindow, pullID in
@@ -437,6 +439,8 @@ final class HistoricalBackfillTests: XCTestCase {
     let tracked = try await client.history.syncHistoricalWindows([])
     XCTAssertTrue(tracked)
     XCTAssertEqual(registrations, 2)
+    // A retry is the same pull, so it sends the same key.
+    XCTAssertEqual(Set(keys).count, 1)
     XCTAssertNotNil(markers.first ?? nil)
     XCTAssertTrue(uploadIDs.allSatisfy { $0 == resumedID })
     let resource = VitalHealthKitStore.remapResource(.body)
@@ -1031,6 +1035,7 @@ final class HistoricalBackfillTests: XCTestCase {
     // One registration, one ID on every upload, and the pull is closed.
     XCTAssertEqual(registrations.count, 1)
     XCTAssertEqual(registrations.first?.backfillType, .workouts)
+    XCTAssertEqual(registrations.first?.idempotencyKey, storage.historicalPull(for: .workouts)?.idempotencyKey)
     XCTAssertTrue(uploads.allSatisfy { $0.pullID == pullID })
     XCTAssertEqual(storage.historicalPull(for: .workouts)?.done, true)
     XCTAssertTrue(storage.historicalStageDone(for: VitalHealthKitStore.remapResource(.workout)))
@@ -1129,13 +1134,15 @@ final class HistoricalBackfillTests: XCTestCase {
     let originalID = UUID()
     let replacementID = UUID()
     var registrations = 0
+    var keys: [UUID] = []
     var rejected = false
     var uploads: [WorkoutPullUpload] = []
     let client = workoutPullClient(
       storage: storage,
       authorized: [.workout, .workoutStream],
-      register: { _ in
+      register: { body in
         registrations += 1
+        keys.append(body.idempotencyKey)
         return registrations == 1 ? originalID : replacementID
       },
       upload: { upload in
@@ -1155,6 +1162,8 @@ final class HistoricalBackfillTests: XCTestCase {
     let secondPass = try await client.history.syncHistoricalWindows([])
     XCTAssertTrue(secondPass)
     XCTAssertEqual(registrations, 2)
+    // Another registration took the pull over, so we take it back with a new key.
+    XCTAssertNotEqual(keys[0], keys[1])
     XCTAssertTrue(uploads.contains { $0.isStream })
     XCTAssertTrue(uploads.allSatisfy { $0.pullID == replacementID })
     XCTAssertEqual(storage.historicalPull(for: .workouts)?.pullID, replacementID)
@@ -1222,6 +1231,36 @@ final class HistoricalBackfillTests: XCTestCase {
       storage: storage,
       vitalClient: backend
     )
+  }
+
+  func testLegacyIdempotencyKeyIsDerivedFromTypeAndRange() throws {
+    let start = Date(timeIntervalSinceReferenceDate: 800_000_000.25)
+    let end = Date(timeIntervalSinceReferenceDate: 810_000_000.5)
+    let key = HistoricalPull.legacyIdempotencyKey(.body, query: start ..< end)
+
+    XCTAssertEqual(key, HistoricalPull.legacyIdempotencyKey(.body, query: start ..< end))
+    XCTAssertNotEqual(key, HistoricalPull.legacyIdempotencyKey(.workouts, query: start ..< end))
+    XCTAssertNotEqual(key, HistoricalPull.legacyIdempotencyKey(.body, query: start ..< end.addingTimeInterval(0.001)))
+
+    // RFC 4122 version 5, variant 1.
+    let bytes = key.uuid
+    XCTAssertEqual(bytes.6 >> 4, 5)
+    XCTAssertEqual(bytes.8 >> 6, 0b10)
+  }
+
+  func testRegistrationBodyEncodesIdempotencyKey() throws {
+    let key = UUID()
+    let body = UserSDKHistoricalStageBeginBody(
+      rangeStart: Date(timeIntervalSince1970: 0),
+      rangeEnd: Date(timeIntervalSince1970: 86_400),
+      backfillType: .workouts,
+      idempotencyKey: key
+    )
+    let encoder = JSONEncoder()
+    encoder.keyEncodingStrategy = .convertToSnakeCase
+    let json = try XCTUnwrap(JSONSerialization.jsonObject(with: encoder.encode(body)) as? [String: Any])
+    XCTAssertEqual(json["idempotency_key"] as? String, key.uuidString)
+    XCTAssertNil(json["supports_historical_progress"])
   }
 
   func testFailingResourceDoesNotBlockOtherHistoryAndRetriesNextSync() async throws {
@@ -1578,6 +1617,8 @@ final class HistoricalBackfillTests: XCTestCase {
     }
     var backend = VitalClientProtocol.debug
     backend.sdkStartHistoricalStage = { body in
+      let query = body.rangeStart ..< body.rangeEnd
+      XCTAssertEqual(body.idempotencyKey, HistoricalPull.legacyIdempotencyKey(body.backfillType, query: query))
       return UUID()
     }
     backend.post = { _, _, _, _, final, prioritizedWindow, pullID in

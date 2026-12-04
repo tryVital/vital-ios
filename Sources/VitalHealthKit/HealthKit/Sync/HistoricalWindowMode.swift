@@ -68,7 +68,8 @@ struct HistoricalWindowMode: SyncMode {
 
     pull.pullID = try await client.beginHistoricalStage(
       backfillType,
-      query: backfill.historyStart ..< backfill.historyEnd
+      query: backfill.historyStart ..< backfill.historyEnd,
+      idempotencyKey: pull.idempotencyKey
     )
     _ = try currentWindow(for: resource)
     try storage.setHistoricalPull(pull, for: backfillType)
@@ -88,11 +89,13 @@ struct HistoricalWindowMode: SyncMode {
     return HistoricalPull(historyStart: backfill.historyStart, historyEnd: backfill.historyEnd)
   }
 
-  /// Forgets the pull ID after the backend reported it superseded, so the next window registers again.
+  /// Another registration replaced our pull, e.g. another install of the app.
+  /// The next window registers a new pull with a new key, so the latest registration wins.
   func forgetPullID(for resource: RemappedVitalResource) throws {
     let backfillType = HistoricalBackfill.pullResource(for: resource.wrapped).backfillType
     var pull = currentPull(backfillType)
     pull.pullID = nil
+    pull.idempotencyKey = UUID()
     try client.storage.setHistoricalPull(pull, for: backfillType)
   }
 
