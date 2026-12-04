@@ -265,15 +265,19 @@ public enum AuthenticateRequest {
   /// | None | User A | Sign In user A |
   ///
   /// Your `authenticate` closure can throw CancellationError to abort the identify operation.
-  /// It must only fetch and return credentials: do not invoke or await SDK lifecycle operations
-  /// (`signIn`, `signOut`, or `identifyExternalUser`) from it. Session operations are serialized,
-  /// so awaiting a nested lifecycle operation would deadlock.
+  /// It should only fetch and return credentials. Calling `signOut()` from it is supported.
+  /// Do not invoke or await `signIn` or `identifyExternalUser` from it: session operations are
+  /// serialized, so awaiting a nested sign-in or identification would deadlock.
   ///
   /// JWT sessions are checked before skipping identification for the same external user.
   /// Missing or corrupt credentials cause sign-out (including Health SDK sync-state cleanup)
   /// before authentication. Sessions requiring reauthentication exchange a fresh token.
-  /// `VitalJWTAuthError.keychainInaccessible` means verification must be retried when protected
-  /// data is available; it does not reset the session.
+  ///
+  /// Before first unlock, the JWT session cannot be verified. Identifying the same external user
+  /// is then a no-op, and the session is verified once protected data becomes available.
+  /// Identifying a different external user throws `VitalJWTAuthError.keychainInaccessible`,
+  /// which means identification must be retried when protected data is available. It does not
+  /// reset the session.
   ///
   /// You should identify at regular and signficant moments in your app user lifecycle to ensure that it stays in sync with
   /// the Vital Mobile SDK user state. For example:
@@ -299,8 +303,25 @@ public enum AuthenticateRequest {
     let client = shared
 
     // Identification and cleanup cannot overlap, including cleanup scheduled by JWT invalidation.
-    try await sessionParkingLot.semaphore.acquire()
-    defer { sessionParkingLot.semaphore.release() }
+    try await withSessionGate {
+      try await client.identifyExternalUserWhileHoldingGate(externalUserId, authenticate: authenticate)
+    }
+  }
+
+  private func identifyExternalUserWhileHoldingGate(
+    _ externalUserId: String,
+    authenticate: @Sendable (_ externalUserId: String) async throws -> AuthenticateRequest
+  ) async throws {
+    let client = self
+
+    // Before first unlock, the JWT session cannot be verified. Startup params are readable,
+    // and they are the install-scoped record of the identified user. If they name the same
+    // external user, this is a no-op, as it was before session verification was introduced.
+    // The session is verified when protected data becomes available.
+    if try await isIdentifiedJWTUserWithInaccessibleKeychain(externalUserId) {
+      VitalLogger.core.info("keychain inaccessible; same external user; skipped", source: "Identify")
+      return
+    }
 
     let session = try await client.reconcileJWTSession()
 
@@ -319,6 +340,15 @@ public enum AuthenticateRequest {
       case nil:
         break
       }
+    }
+
+    // Before first unlock, no session change can complete: a JWT sign-in cannot persist its
+    // credentials. Fail before asking the app to authenticate, so it does not mint a sign-in
+    // token that is thrown away. API-key identification is held back too, so that the outcome
+    // does not depend on what the app's authenticate closure returns.
+    guard Current.isProtectedDataAvailable() else {
+      VitalLogger.core.info("protected data unavailable; authentication deferred", source: "Identify")
+      throw VitalJWTAuthError.keychainInaccessible
     }
 
     let request = try await authenticate(externalUserId)
@@ -375,7 +405,7 @@ public enum AuthenticateRequest {
 
     VitalLogger.core.info("identified external user \(externalUserId); user_id = \(resolvedUserId))", source: "Identify")
 
-    shared.statusDidChange.send(())
+    client.statusDidChange.send(())
   }
 
 
@@ -408,13 +438,18 @@ public enum AuthenticateRequest {
     // Make sure client has been setup & automaticConfiguration has been ran once
     let client = shared
 
-    try await sessionParkingLot.semaphore.acquire()
-    defer { sessionParkingLot.semaphore.release() }
+    // Before first unlock, the sign-in cannot persist its credentials. Fail before exchanging
+    // the token.
+    guard Current.isProtectedDataAvailable() else {
+      throw VitalJWTAuthError.keychainInaccessible
+    }
 
-    try await client.reconcileJWTSession()
-    try await client.signOutAPIKeySessionForJWTSignIn()
+    return try await withSessionGate {
+      try await client.reconcileJWTSession()
+      try await client.signOutAPIKeySessionForJWTSignIn()
 
-    return try await Self._privateSignIn(withRawToken: token, configuration: configuration)
+      return try await Self._privateSignIn(withRawToken: token, configuration: configuration)
+    }
   }
 
   @discardableResult
@@ -728,12 +763,12 @@ public enum AuthenticateRequest {
     Task { [weak self] in
       guard let self else { return }
       do {
-        try await Self.sessionParkingLot.semaphore.acquire()
-        defer { Self.sessionParkingLot.semaphore.release() }
-        guard Self.clientInitLock.withLock({ Self.client === self }) else { return }
-        // Recheck after acquiring the gate: a newer JWT or API-key session may have
-        // replaced the invalid session while this cleanup task was waiting.
-        try await reconcileJWTSession()
+        try await Self.withSessionGate {
+          guard Self.clientInitLock.withLock({ Self.client === self }) else { return }
+          // Recheck after acquiring the gate: a newer JWT or API-key session may have
+          // replaced the invalid session while this cleanup task was waiting.
+          try await self.reconcileJWTSession()
+        }
       } catch {
         VitalLogger.core.error("session reconciliation deferred: \(error)", source: "SignOut")
       }
@@ -860,17 +895,87 @@ public enum AuthenticateRequest {
 
   public func signOut() async {
     // Explicit sign-out must finish even when its caller has been cancelled.
+    // `Task.init` inherits task-local values, so a sign-out from inside a session operation
+    // (e.g., the `identifyExternalUser` authenticate closure) is still recognized as nested.
     await Task {
       do {
-        try await Self.sessionParkingLot.semaphore.acquire()
-        defer { Self.sessionParkingLot.semaphore.release() }
         // The user asked to sign out: a Keychain record that cannot be deleted right now must not
         // keep them signed in. It is left disowned, and discarded by migration once readable.
-        try await signOutSession(requireCredentialDeletion: false)
+        if Self.isHoldingSessionGate {
+          // Nested in a session operation that holds the gate. Acquiring it again would deadlock.
+          try await signOutSession(requireCredentialDeletion: false)
+        } else {
+          try await Self.withSessionGate {
+            try await self.signOutSession(requireCredentialDeletion: false)
+          }
+        }
       } catch {
         VitalLogger.core.error("sign-out failed: \(error)", source: "SignOut")
       }
     }.value
+  }
+
+  /// Marks the session gate as held by the current task tree.
+  private final class SessionGateHold: @unchecked Sendable {
+    private let lock = NSLock()
+    private var held = true
+
+    var isHeld: Bool {
+      lock.withLock { held }
+    }
+
+    func release() {
+      lock.withLock { held = false }
+    }
+  }
+
+  @TaskLocal private static var sessionGateHold: SessionGateHold?
+
+  /// Whether the current task runs inside a session operation that still holds the gate.
+  ///
+  /// A task spawned inside the operation inherits the hold, but outlives it if not awaited.
+  /// Such a task must acquire the gate normally once the operation has released it.
+  private static var isHoldingSessionGate: Bool {
+    sessionGateHold?.isHeld == true
+  }
+
+  /// Serializes session operations: identification, sign-in, sign-out and JWT reconciliation.
+  private static func withSessionGate<T>(_ body: () async throws -> T) async throws -> T {
+    try await sessionParkingLot.semaphore.acquire()
+
+    let hold = SessionGateHold()
+
+    defer {
+      hold.release()
+      sessionParkingLot.semaphore.release()
+    }
+
+    return try await $sessionGateHold.withValue(hold) {
+      try await body()
+    }
+  }
+
+  /// Whether `externalUserId` is the identified JWT user, and the Keychain cannot be read.
+  ///
+  /// Only an inaccessible read counts: a broken record that fails to be deleted during cleanup
+  /// also reports `keychainInaccessible`, but it must not be skipped.
+  private func isIdentifiedJWTUserWithInaccessibleKeychain(_ externalUserId: String) async throws -> Bool {
+    guard
+      let params = Current.startupParamsStorage.get(),
+      params.externalUserId == externalUserId,
+      case .jwt = params.authStrategy
+    else {
+      return false
+    }
+
+    do {
+      // Read-only: undecodable records are reported as missing, without cleanup.
+      _ = try await jwtAuth.sessionSnapshot(notifyInvalidation: false)
+      return false
+
+    } catch VitalJWTAuthError.keychainInaccessible {
+      return true
+    }
   }
 
   /// Called only while holding the session gate. An inaccessible Keychain is not a broken session.

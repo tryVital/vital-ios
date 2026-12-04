@@ -1,0 +1,142 @@
+# Launch Before First Unlock
+
+After a reboot, iOS can launch the app in the background before the user first unlocks the
+device. HealthKit background delivery, BGProcessing tasks and iOS 15+ prewarming all do this.
+Until first unlock, the files and Keychain items protected until first unlock are unreadable.
+HealthKit data is unreadable whenever the device is locked, including after first unlock.
+
+The SDK must use these launches to set up HealthKit observers, because HealthKit expects them
+at every launch. It must not sync, and it must not act on state that it cannot read.
+
+## Storage map
+
+| Store | Protection | Readable before first unlock | Contents |
+|---|---|---|---|
+| Gist Storage (`VitalGistStorage`, `Application Support/io.tryvital.VitalCore`) | `.noFileProtection` | Yes | Startup params, Core sign-out epoch, legacy JWT gist, Health configuration, Health sign-out epoch, `SyncProgress`, workout stream worklist, user history |
+| Keychain (`VitalSecureStorage`) | `accessibleAfterFirstUnlock` | No | JWT record, legacy Health configuration (before migration to Gist) |
+| UserDefaults suite `tryVital` (`VitalBackStorage.live`) | App default, until first unlock | No: reads empty | Anchors, `LocalSyncState`, pause flag, historical backfill state, connected source flags |
+| Workout stream staging (`WorkoutStreamStagingStore`) | App default | No | Staged stream pages |
+| Protected data probe (`io.tryvital.VitalCore/protected_data_probe`) | `.completeFileProtectionUntilFirstUserAuthentication` | No, by design | Empty |
+| HealthKit store | Managed by HealthKit | No, and not while locked | Health data |
+
+UserDefaults does not fail before first unlock: it reads empty. Any code that treats a
+missing value as "fresh state" will act on wrong state, and may write it back over the real
+state.
+
+Moving the UserDefaults state to Gist Storage would not help. HealthKit reads fail while the
+device is locked, so a sync cannot run before first unlock regardless of where its state is.
+
+## Launch sequence
+
+1. The host app calls `VitalHealthKitClient.automaticConfiguration()` during app launch.
+2. Accessing `VitalHealthKitClient.shared` binds it to the Core SDK. `SignOutCatchUp.catchUp`
+   runs first, then the sign-out task is registered, then the unlock observers.
+3. `HealthConfigurationStore.get()` reads the configuration from Gist Storage. It throws only
+   if the configuration is still in the legacy Keychain item, which happens only on the first
+   launch after upgrading from 1.9.1 or earlier.
+4. `setConfiguration` runs synchronously and spawns:
+   - `getLocalSyncState()`, which throws `ProtectedDataUnavailableError` before first unlock.
+   - `checkBackgroundUpdates`, which registers observer queries and enables background
+     delivery. This reads only the in-memory configuration, HealthKit authorization status,
+     the static list of observed sample types, and `BGTaskScheduler`. It must not read
+     UserDefaults.
+   - `scheduleUnnotifiedResourceRescue`, 1 second later.
+5. `VitalClient.automaticConfiguration()` configures the Core SDK from startup params in Gist
+   Storage. JWT session reconciliation is scheduled, and is deferred while the Keychain is
+   inaccessible.
+
+## Invariants
+
+**Observer setup**
+- `setConfiguration` must stay synchronous, and must start observer setup without waiting on
+  the network, the Keychain or UserDefaults.
+- Everything `checkBackgroundUpdates` needs must be readable before first unlock. Do not add
+  a UserDefaults or Keychain read to this path. Store new inputs in Gist Storage.
+- Enabling background delivery commonly fails before first unlock. Failures are retried on
+  `protectedDataDidBecomeAvailableNotification` and on foreground.
+
+**Sync**
+- Nothing may read or write UserDefaults sync state before first unlock. The gate is
+  `VitalHealthKitClient.isProtectedDataAvailable`, backed by
+  `VitalProtectedData.isAvailableAfterFirstUnlock`, and it is checked in:
+  - `run(_:_:mode:)`: the resource is recorded in `resourcesDeferredUntilUnlock`, and the
+    sync returns `.skipped`.
+  - `nudgeHistory`: returns without starting history.
+  - `getLocalSyncState`: throws `ProtectedDataUnavailableError`.
+- The gate runs before `canStartSync`, because the pause flag is itself in UserDefaults and
+  reads `false` before first unlock.
+- A skipped sync must not move anchors forward. The HealthKit completion handler is still
+  called, and the samples are picked up by a later sync.
+- `getLocalSyncState` must never create a new `LocalSyncState` from an empty read. A new state
+  starts the backfill over from now, and turns on windowed history.
+
+**Resuming after unlock**
+- `resumeSyncDeferredUntilUnlock` runs on `protectedDataDidBecomeAvailableNotification` and on
+  foreground. It does nothing until protected data is available and the SDK is configured.
+- It revalidates `LocalSyncState`, calls `checkBackgroundUpdates` again, and syncs the
+  deferred resources inside `withUIKitBackgroundTask`.
+- Calling `checkBackgroundUpdates` again is safe: it rebuilds observers only if the set of
+  active resources or determined object types has changed. It covers HealthKit reporting
+  authorization as undetermined before first unlock, if it does.
+- The deferred set is in memory. If the process dies before unlock, the next launch's
+  observer callouts and unnotified-resource rescue cover it.
+
+**Clearing UserDefaults**
+- Sign-out (Core and Health) and the Health sign-out catch-up clear the `tryVital` suite with
+  `VitalBackStorage.clean`. Before first unlock, the clear may not persist.
+- `DeferredDefaultsClean` handles this: a clear before first unlock also sets
+  `vital_pending_defaults_clean` in Gist Storage. Once protected data is available, the clear
+  is repeated before the next access to the suite, and the flag is removed.
+- Every closure in `VitalBackStorage.live` must call `performIfNeeded()` before touching
+  UserDefaults. This is what guarantees that nothing reads the previous user's state after
+  unlock. Do not add another UserDefaults suite or a direct `UserDefaults` access without it.
+- The repeated clear runs at most once per process, so it cannot wipe state written after it,
+  even if the flag cannot be removed.
+
+**Probe**
+- A positive result is cached for the process lifetime: once available, the protected data
+  stays available until reboot.
+- The probe reads the file if it exists, and otherwise creates it. Both fail before first
+  unlock. Do not change its protection class, and do not delete it in sign-out cleanup.
+- Apps whose default file protection is `complete` may have UserDefaults that are unreadable
+  whenever the device is locked. The probe does not detect this.
+
+**Core SDK**
+- Keychain items are `accessibleAfterFirstUnlock`, so a successful read means the Keychain
+  stays readable until reboot.
+- Startup params in Gist Storage are the install-scoped record of the sign-in. Status and
+  `currentUserId` trust them when the Keychain is inaccessible.
+- `identifyExternalUser` with the same external user (per startup params) and an unreadable
+  Keychain is a no-op. Only an unreadable Keychain counts: a broken record that fails to be
+  deleted also reports `keychainInaccessible`, and must still fail.
+- JWT reconciliation runs again on `protectedDataDidBecomeAvailableNotification`.
+
+## Timings
+
+| What | Value | Where |
+|---|---|---|
+| Budget for each HealthKit background delivery, including stream drain | 20 seconds | `backgroundSyncBudget` |
+| Unnotified-resource rescue | 1 second after launch or `ask`, bounded by 20 seconds | `scheduleUnnotifiedResourceRescue` |
+| Foreground history after moving to the background | Cancelled after 20 seconds | `HistoricalBackfillCoordinator.appStateDidChange` |
+| BGProcessing | At least 6 hours apart; requires power and network | `submitProcessingTasks` |
+| `LocalSyncState` revalidation | Backend `expires_in`, default 4 hours | `getLocalSyncState` |
+
+The HealthKit completion handler must be called for every delivery, including skipped ones.
+The 20-second budget keeps the SDK inside the time HealthKit allows for the callback.
+
+## Known gaps
+
+- On the first launch after upgrading from 1.9.1 or earlier, before first unlock, the Health
+  configuration is still in the Keychain. The Health SDK stays unconfigured until the next
+  launch.
+
+## Testing on a device
+
+The simulator does not enforce file protection. To test:
+
+1. Install a build with background delivery enabled and permissions granted.
+2. Reboot the device, and do not unlock it.
+3. Trigger a background launch, e.g. by saving a sample from a paired Apple Watch.
+4. Unlock, then check the SDK logs (sources `ProtectedData`, `Sync`, `EnableBgDelivery`,
+   `Identify`) for: observers registered at launch, syncs deferred, and deferred syncs run
+   after unlock.

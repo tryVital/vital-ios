@@ -94,6 +94,10 @@ public enum PermissionOutcome: Equatable, Sendable {
   private var cancellables: Set<AnyCancellable> = []
 
   internal let backgroundDeliveryEnabled: ProtectedBox<Bool> = .init(value: false)
+
+  /// Sync state is stored in UserDefaults, which reads empty before first unlock.
+  var isProtectedDataAvailable: () -> Bool = { VitalProtectedData.isAvailableAfterFirstUnlock }
+  let resourcesDeferredUntilUnlock = DeferredResources()
   private let backendSyncStateParkingLot = ParkingLot()
   private let connectDisconnectParkingLot = ParkingLot()
 
@@ -162,6 +166,7 @@ public enum PermissionOutcome: Equatable, Sendable {
     client.registerProcessingTaskHandlers()
 
     client.retryBackgroundDeliveryEnablementOnUnlock()
+    client.resumeSyncOnUnlock()
 
     AppStateTracker.shared.register { state in
       Task { @MainActor in
@@ -174,6 +179,7 @@ public enum PermissionOutcome: Equatable, Sendable {
 
       case .foreground:
         client.retryFailedBackgroundDeliveryEnablement()
+        client.resumeSyncDeferredUntilUnlock()
         client.scheduleDeprioritizedResourceRetries()
 
         // Sync profile since most of the content is not observable.
@@ -568,6 +574,51 @@ extension VitalHealthKitClient {
         self?.retryFailedBackgroundDeliveryEnablement()
       }
       .store(in: &cancellables)
+  }
+
+  func resumeSyncOnUnlock(notificationCenter: NotificationCenter = .default) {
+    notificationCenter.publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)
+      .sink { [weak self] _ in
+        self?.resumeSyncDeferredUntilUnlock()
+      }
+      .store(in: &cancellables)
+  }
+
+  /// Catches up on work skipped before first unlock: observers that could not be set up because
+  /// authorization was undetermined, sync state revalidation, and deferred resource syncs.
+  func resumeSyncDeferredUntilUnlock() {
+    guard
+      isProtectedDataAvailable(),
+      self.configuration.isNil() == false
+    else {
+      return
+    }
+
+    let resources = resourcesDeferredUntilUnlock.drain()
+
+    scope.task(priority: .high) {
+      _ = try await self.getLocalSyncState()
+    }
+
+    if backgroundDeliveryEnabled.value == true {
+      scope.task(priority: .high) {
+        try await self.checkBackgroundUpdates(isBackgroundEnabled: true)
+      }
+    }
+
+    guard !resources.isEmpty else {
+      return
+    }
+
+    VitalLogger.healthKit.info("syncing \(resources.count) deferred resources", source: "ProtectedData")
+
+    scope.task(priority: .high) {
+      await self.withUIKitBackgroundTask("vital-sync-deferred-until-unlock") {
+        for resource in resources {
+          await self.sync(resource, [.maintenanceTask])
+        }
+      }
+    }
   }
 
   /// Enables background delivery for a new set of observed sample types.
@@ -995,6 +1046,11 @@ extension VitalHealthKitClient {
     syncID: SyncProgress.SyncID? = nil,
     forceRemoteCheck: Bool = false
   ) async throws -> LocalSyncState {
+    // Before first unlock, a missing state would be mistaken for a new connection.
+    guard isProtectedDataAvailable() else {
+      throw ProtectedDataUnavailableError()
+    }
+
     // If we have a LocalSyncState with valid TTL, return it.
     if
       let state = storage.getLocalSyncState(),

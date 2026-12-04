@@ -18,6 +18,7 @@ extension VitalHealthKitClient {
   func nudgeHistory(_ tags: Set<SyncContextTag>) async {
     guard
       !Task.isCancelled,
+      isProtectedDataAvailable(),
       !pauseSynchronization
     else {
       return
@@ -59,6 +60,13 @@ extension VitalHealthKitClient {
     let progressStore = SyncProgressStore.shared
     let resource = remappedResource.wrapped
     let syncID = mode.syncID(for: remappedResource, tags: tags)
+
+    guard isProtectedDataAvailable() else {
+      // Sync state reads empty before first unlock. The sync resumes once it is available.
+      VitalLogger.healthKit.info("[\(resource.logDescription)] deferred until first unlock", source: "Sync")
+      resourcesDeferredUntilUnlock.insert(remappedResource)
+      return .skipped
+    }
 
     guard canStartSync(resource) else {
       return .skipped
@@ -595,6 +603,29 @@ private enum PipelineStage {
       return "timedOut"
     case .success:
       return "success"
+    }
+  }
+}
+
+/// Thrown when sync state is read before first unlock.
+struct ProtectedDataUnavailableError: Error {}
+
+/// Resources whose sync was skipped before first unlock.
+final class DeferredResources: @unchecked Sendable {
+  private let lock = NSLock()
+  private var resources: Set<RemappedVitalResource> = []
+
+  func insert(_ resource: RemappedVitalResource) {
+    lock.withLock {
+      _ = resources.insert(resource)
+    }
+  }
+
+  func drain() -> Set<RemappedVitalResource> {
+    lock.withLock {
+      let drained = resources
+      resources = []
+      return drained
     }
   }
 }
