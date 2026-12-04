@@ -944,6 +944,8 @@ public enum AuthenticateRequest {
     self.storage.clean()
     try Current.startupParamsStorage.set(nil)
 
+    // Legacy Health SDK configuration, if not migrated yet. The Health SDK now stores its
+    // configuration in Gist Storage, and clears it in its own sign-out task.
     Current.secureStorage.clean(key: health_secureStorageKey)
 
     self.configuration.clean()

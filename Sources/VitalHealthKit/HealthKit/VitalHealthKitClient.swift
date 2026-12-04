@@ -84,7 +84,7 @@ public enum PermissionOutcome: Equatable, Sendable {
   let workoutStreamWorklist: WorkoutStreamWorklistStore
 
   let store: VitalHealthKitStore
-  private let secureStorage: VitalSecureStorage
+  let configurationStore: HealthConfigurationStore
   let vitalClient: VitalClientProtocol
 
   let _status: PassthroughSubject<Status, Never>
@@ -120,14 +120,14 @@ public enum PermissionOutcome: Equatable, Sendable {
     configuration: ProtectedBox<Configuration> = .init(),
     store: VitalHealthKitStore = .live,
     storage: VitalHealthKitStorage = .init(storage: .live),
-    secureStorage: VitalSecureStorage = .init(keychain: .live),
+    configurationStore: HealthConfigurationStore = .init(),
     vitalClient: VitalClientProtocol = .live,
     workoutStreamWorklist: WorkoutStreamWorklistStore = .shared
   ) {
     self.store = store
     self.storage = storage
     self.workoutStreamWorklist = workoutStreamWorklist
-    self.secureStorage = secureStorage
+    self.configurationStore = configurationStore
     self.vitalClient = vitalClient
     self.configuration = configuration
 
@@ -140,7 +140,7 @@ public enum PermissionOutcome: Equatable, Sendable {
   }
 
   private static func bind(_ client: VitalHealthKitClient, core: VitalClient) {
-    let signOutCatchUp = SignOutCatchUp(storage: client.storage)
+    let signOutCatchUp = SignOutCatchUp(storage: client.storage, configurationStore: client.configurationStore)
 
     // Clean up for any sign-out that happened before this point, before sync can start.
     signOutCatchUp.catchUp(coreEpoch: VitalClient.signOutEpoch)
@@ -150,6 +150,7 @@ public enum PermissionOutcome: Equatable, Sendable {
       // If we are supporting this behaviour, it must be an opt-in.
 
       await client.resetAutoSync()
+      client.clearStoredConfiguration()
 
       // The Core SDK records the new epoch before running sign-out tasks.
       signOutCatchUp.markCleanedUp(coreEpoch: VitalClient.signOutEpoch)
@@ -230,39 +231,21 @@ public enum PermissionOutcome: Equatable, Sendable {
   @objc(automaticConfigurationWithCompletion:)
   public static func automaticConfiguration(completion: (() -> Void)? = nil) {
     do {
-      try applyStoredConfiguration(completion: completion)
-
-    } catch VitalKeychainError.interactionNotAllowed {
-      completion?()
-
-      // Launched in the background before first unlock: the stored configuration is unreadable.
-      // Retry once protected data becomes available, so that this process does not run without
-      // observers and background delivery until the next launch.
-      VitalLogger.healthKit.info("keychain inaccessible; will retry after unlock", source: "AutoConfig")
-
-      automaticConfigurationRetry.schedule {
-        try applyStoredConfiguration(completion: nil)
+      // The configuration is readable before first unlock, so the observer queries are set up
+      // during app launch, as HealthKit requires.
+      guard let payload = try self.shared.configurationStore.get() else {
+        completion?()
+        return
       }
 
+      configure(payload)
+      VitalClient.automaticConfiguration(completion: completion)
     } catch let error {
       completion?()
       /// Bailout, there's nothing else to do here.
       /// (But still try to log it if we have a logger around)
       VitalLogger.healthKit.error("Failed to perform automatic configuration: \(error)")
     }
-  }
-
-  private static let automaticConfigurationRetry = UnlockRetry()
-
-  private static func applyStoredConfiguration(completion: (() -> Void)?) throws {
-    let secureStorage = self.shared.secureStorage
-    guard let payload: Configuration = try secureStorage.get(key: health_secureStorageKey) else {
-      completion?()
-      return
-    }
-
-    configure(payload)
-    VitalClient.automaticConfiguration(completion: completion)
   }
 
   /// **Synchronously** set the configuration and kick off the side effects.
@@ -273,10 +256,10 @@ public enum PermissionOutcome: Equatable, Sendable {
     configuration: Configuration
   ) {
     do {
-      try secureStorage.set(value: configuration, key: health_secureStorageKey)
+      try configurationStore.set(configuration)
     }
     catch {
-      VitalLogger.healthKit.info("We weren't able to securely store Configuration: \(error)")
+      VitalLogger.healthKit.info("We weren't able to store Configuration: \(error)")
     }
 
     self.configuration.set(value: configuration)
@@ -968,6 +951,15 @@ extension VitalHealthKitClient {
           source: "ManualSync"
         )
       }
+    }
+  }
+
+  /// Sign-out clears the configuration, so that the Health SDK is not configured on the next launch.
+  func clearStoredConfiguration() {
+    do {
+      try configurationStore.set(nil)
+    } catch let error {
+      VitalLogger.healthKit.error("failed to clear configuration: \(error)", source: "Reset")
     }
   }
 
