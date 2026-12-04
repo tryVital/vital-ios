@@ -225,6 +225,12 @@ final class HistoricalBackfillCoordinator {
         let historyStart = state.historicalStartDate(for: historyResource)
         let historyEnd = state.historicalEndDate
         guard historyStart < historyEnd else {
+          // The backend tracks the pull until its final upload.
+          if try await !closeAbandonedPull(resource, historyResource: historyResource, tags: tags) {
+            excludeFailedResource(resource)
+            continue
+          }
+
           storage.clearHistoricalBackfill(for: resource)
           storage.markHistoricalStageDone(for: resource)
 
@@ -474,6 +480,61 @@ final class HistoricalBackfillCoordinator {
     default:
       return true
     }
+  }
+
+  /// Sends the final upload of an unfinished pull whose history range became empty, so the backend
+  /// settles it. Returns whether the backfill may be dropped. A failed upload is retried
+  /// at the next opportunity, like any owed upload.
+  private func closeAbandonedPull(
+    _ resource: RemappedVitalResource,
+    historyResource: VitalResource,
+    tags: Set<SyncContextTag>
+  ) async throws -> Bool {
+    let storage = client.storage
+    let backfillType = historyResource.backfillType
+    guard
+      let backfill = try storage.historicalBackfill(for: resource),
+      !backfill.completed,
+      let pull = storage.historicalPull(for: backfillType),
+      pull.historyStart == backfill.historyStart,
+      pull.historyEnd == backfill.historyEnd,
+      let pullID = pull.pullID,
+      let payload = HistoricalWindowMode.emptyHistoricalPayload(for: resource.wrapped)
+    else {
+      return true
+    }
+
+    var skippedWindows: [SDKSkippedWindow]? = nil
+    if !pull.skippedWindows.isEmpty {
+      skippedWindows = pull.skippedWindows
+    }
+
+    do {
+      try await client.vitalClient.post(
+        payload,
+        .historical(start: pull.historyStart, end: pull.historyEnd),
+        .appleHealthKit,
+        TimeZone(identifier: backfill.timeZone) ?? .current,
+        true,
+        nil,
+        pullID,
+        skippedWindows
+      )
+    } catch is CancellationError {
+      return false
+    } catch {
+      // A coded 409 means the pull was already replaced: drop it without registering again.
+      guard requiresHistoricalRegistration(error) else {
+        let syncID = HistoricalWindowMode(client: client, backfill: backfill, reportsProgress: true)
+          .syncID(for: resource, tags: tags)
+        SyncProgressStore.shared.recordError(syncID, error, context: "Closing abandoned historical pull")
+        return false
+      }
+    }
+
+    // Workouts and streams share the pull: it is closed once.
+    storage.clearHistoricalPull(for: backfillType)
+    return true
   }
 
   private func forgetSkippedWindows(of backfill: HistoricalBackfill, for historyResource: VitalResource) throws {

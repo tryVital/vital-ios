@@ -1192,10 +1192,11 @@ final class HistoricalBackfillTests: XCTestCase {
 
       return pullID
     }
-    backend.post = { data, _, _, _, final, prioritizedWindow, pullID, skippedWindows in
+    backend.post = { data, stage, _, _, final, prioritizedWindow, pullID, skippedWindows in
       try upload(
         HistoricalUpload(
           data: data,
+          stage: stage,
           final: final,
           marker: prioritizedWindow,
           pullID: pullID,
@@ -1511,6 +1512,108 @@ final class HistoricalBackfillTests: XCTestCase {
 
     XCTAssertTrue(storage.historicalStageDone(for: resource))
     XCTAssertEqual(storage.historicalPull(for: .body)?.skippedWindows, [])
+  }
+
+  // MARK: An emptied history range closes its pull
+
+  /// A registered, unfinished pull whose history range then becomes empty.
+  private func abandonedPullClient(
+    pullID: UUID,
+    upload: @escaping (HistoricalUpload) throws -> Void
+  ) async throws -> (VitalHealthKitClient, VitalHealthKitStorage, HistoricalBackfill) {
+    let (client, storage, _) = try windowFailureClient(
+      URLError(.notConnectedToInternet),
+      pullID: pullID,
+      upload: upload
+    )
+    let resource = VitalHealthKitStore.remapResource(.body)
+
+    // Registers the pull, then fails to read the window.
+    _ = try await client.history.syncHistoricalWindows([])
+    let backfill = try XCTUnwrap(storage.historicalBackfill(for: resource))
+    XCTAssertEqual(storage.historicalPull(for: .body)?.pullID, pullID)
+
+    let local = try XCTUnwrap(storage.getLocalSyncState())
+    try storage.setLocalSyncState(state(ingestionStart: local.historicalEndDate))
+    return (client, storage, backfill)
+  }
+
+  func testEmptiedHistoryRangeSendsTheFinalUploadOnTheOldPull() async throws {
+    let pullID = UUID()
+    var uploads: [HistoricalUpload] = []
+    let (client, storage, backfill) = try await abandonedPullClient(pullID: pullID) { uploads.append($0) }
+    let skipped = SDKSkippedWindow(
+      startDate: backfill.windowStart,
+      endDate: backfill.windowEnd,
+      errorType: "http_422",
+      errorDetails: "bad sample"
+    )
+    var pull = try XCTUnwrap(storage.historicalPull(for: .body))
+    pull.skippedWindows = [skipped]
+    try storage.setHistoricalPull(pull, for: .body)
+
+    _ = try await client.history.syncHistoricalWindows([])
+
+    XCTAssertEqual(uploads.count, 1)
+    let final = try XCTUnwrap(uploads.first)
+    XCTAssertTrue(final.final)
+    XCTAssertNil(final.marker)
+    XCTAssertEqual(final.pullID, pullID)
+    XCTAssertEqual(final.skippedWindows, [skipped])
+    XCTAssertEqual(final.data, .summary(.body(BodyPatch(timeZones: [:]))))
+    guard case let .historical(start, end) = final.stage else {
+      return XCTFail("Expected a historical upload")
+    }
+    XCTAssertEqual(start, backfill.historyStart)
+    XCTAssertEqual(end, backfill.historyEnd)
+
+    let resource = VitalHealthKitStore.remapResource(.body)
+    XCTAssertTrue(storage.historicalStageDone(for: resource))
+    XCTAssertNil(try storage.historicalBackfill(for: resource))
+    XCTAssertNil(storage.historicalPull(for: .body))
+  }
+
+  func testEmptiedHistoryRangeRetriesItsFinalUploadUntilSettled() async throws {
+    var attempts = 0
+    let (client, storage, _) = try await abandonedPullClient(pullID: UUID()) { upload in
+      attempts += 1
+      XCTAssertNil(upload.skippedWindows)
+      switch attempts {
+      case 1:
+        throw URLError(.notConnectedToInternet)
+      default:
+        // The pull was already replaced: drop it without registering again.
+        throw historicalConflict("historical_pull_superseded")
+      }
+    }
+    let resource = VitalHealthKitStore.remapResource(.body)
+
+    _ = try await client.history.syncHistoricalWindows([])
+    XCTAssertEqual(attempts, 1)
+    XCTAssertFalse(storage.historicalStageDone(for: resource))
+    XCTAssertNotNil(try storage.historicalBackfill(for: resource))
+
+    _ = try await client.history.syncHistoricalWindows([])
+    XCTAssertEqual(attempts, 2)
+    XCTAssertTrue(storage.historicalStageDone(for: resource))
+    XCTAssertNil(storage.historicalPull(for: .body))
+
+    _ = try await client.history.syncHistoricalWindows([])
+    XCTAssertEqual(attempts, 2)
+  }
+
+  func testEmptyHistoryRangeWithoutABackfillSendsNothing() async throws {
+    var uploads = 0
+    let (client, storage, _) = try windowFailureClient(URLError(.notConnectedToInternet)) { _ in uploads += 1 }
+    let resource = VitalHealthKitStore.remapResource(.body)
+    storage.clearHistoricalBackfill(for: resource)
+    let local = try XCTUnwrap(storage.getLocalSyncState())
+    try storage.setLocalSyncState(state(ingestionStart: local.historicalEndDate))
+
+    _ = try await client.history.syncHistoricalWindows([])
+
+    XCTAssertEqual(uploads, 0)
+    XCTAssertTrue(storage.historicalStageDone(for: resource))
   }
 
   func testEveryHistoricalResourceHasAnEmptyHistoricalPayload() {
@@ -2308,6 +2411,7 @@ private struct WorkoutPullUpload {
 
 private struct HistoricalUpload {
   let data: ProcessedResourceData
+  let stage: TaggedPayload.Stage
   let final: Bool
   let marker: SDKPrioritizedWindow?
   let pullID: UUID?
