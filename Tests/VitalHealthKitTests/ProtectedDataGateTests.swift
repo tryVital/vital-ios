@@ -9,10 +9,10 @@ final class ProtectedDataGateTests: XCTestCase {
     let client = VitalHealthKitClient(configuration: .init(value: .init()), store: .debug, storage: .init(storage: .debug))
     client.isProtectedDataAvailable = { false }
 
-    let steps = VitalHealthKitStore.remapResource(.activity)
-    await client.sync(steps, [])
+    let activity = VitalHealthKitStore.remapResource(.activity)
+    await client.sync(activity, [])
 
-    XCTAssertEqual(client.resourcesDeferredUntilUnlock.drain(), [steps])
+    XCTAssertEqual(client.resourcesDeferredUntilUnlock.drain(), [activity])
   }
 
   func testLocalSyncStateIsNotCreatedBeforeFirstUnlock() async {
@@ -22,9 +22,9 @@ final class ProtectedDataGateTests: XCTestCase {
 
     do {
       _ = try await client.getLocalSyncState()
-      XCTFail("Expected ProtectedDataUnavailableError")
+      XCTFail("Expected inaccessible keychain error")
     } catch {
-      XCTAssertTrue(error is ProtectedDataUnavailableError)
+      XCTAssertEqual(error as? VitalJWTAuthError, .keychainInaccessible)
     }
 
     XCTAssertNil(storage.getLocalSyncState())
@@ -34,10 +34,31 @@ final class ProtectedDataGateTests: XCTestCase {
     let client = VitalHealthKitClient(configuration: .init(value: .init()), store: .debug, storage: .init(storage: .debug))
     client.isProtectedDataAvailable = { false }
 
-    let steps = VitalHealthKitStore.remapResource(.activity)
-    client.resourcesDeferredUntilUnlock.insert(steps)
+    let activity = VitalHealthKitStore.remapResource(.activity)
+    client.resourcesDeferredUntilUnlock.insert(activity)
     client.resumeSyncDeferredUntilUnlock()
 
-    XCTAssertEqual(client.resourcesDeferredUntilUnlock.drain(), [steps])
+    XCTAssertEqual(client.resourcesDeferredUntilUnlock.drain(), [activity])
+  }
+
+  func testSignOutForgetsDeferredSyncs() async {
+    let client = VitalHealthKitClient(configuration: .init(value: .init()), store: .debug, storage: .init(storage: .debug))
+    client.resourcesDeferredUntilUnlock.insert(VitalHealthKitStore.remapResource(.activity))
+
+    await client.resetAutoSync()
+
+    XCTAssertEqual(client.resourcesDeferredUntilUnlock.drain(), [])
+  }
+
+  func testResumeDoesNothingWhenSignedOut() {
+    let client = VitalHealthKitClient(configuration: .init(value: .init()), store: .debug, storage: .init(storage: .debug))
+    client.isProtectedDataAvailable = { true }
+    XCTAssertFalse(VitalClient.status.contains(.signedIn))
+
+    let activity = VitalHealthKitStore.remapResource(.activity)
+    client.resourcesDeferredUntilUnlock.insert(activity)
+    client.resumeSyncDeferredUntilUnlock()
+
+    XCTAssertEqual(client.resourcesDeferredUntilUnlock.drain(), [activity])
   }
 }

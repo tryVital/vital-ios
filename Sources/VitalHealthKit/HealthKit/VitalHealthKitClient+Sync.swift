@@ -65,6 +65,13 @@ extension VitalHealthKitClient {
       // Sync state reads empty before first unlock. The sync resumes once it is available.
       VitalLogger.healthKit.info("[\(resource.logDescription)] deferred until first unlock", source: "Sync")
       resourcesDeferredUntilUnlock.insert(remappedResource)
+
+      // Protected data may have become available between the check and the insert, after the
+      // unlock handler drained the deferred resources.
+      if isProtectedDataAvailable() {
+        resumeSyncDeferredUntilUnlock()
+      }
+
       return .skipped
     }
 
@@ -606,9 +613,6 @@ private enum PipelineStage {
     }
   }
 }
-
-/// Thrown when sync state is read before first unlock.
-struct ProtectedDataUnavailableError: Error {}
 
 /// Resources whose sync was skipped before first unlock.
 final class DeferredResources: @unchecked Sendable {

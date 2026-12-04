@@ -510,6 +510,53 @@ final class VitalJWTSessionTests: XCTestCase {
     XCTAssertNil(state.params)
   }
 
+  func testUnawaitedSignOutStartedInAuthenticateCallbackCompletesBeforeSignIn() async throws {
+    try seedRecord()
+    let token = try rawSignInToken()
+    let state = self.state!
+    let client = self.client!
+    let spawned = SpawnedTask()
+
+    try await VitalClient.identifyExternalUser("another-external-user") { _ in
+      state.lock.withLock { state.authenticateCount += 1 }
+      spawned.set(Task { await client.signOut() })
+      // The spawned sign-out starts while the callback is still running.
+      try await Task.sleep(nanoseconds: 200 * NSEC_PER_MSEC)
+      return .signInToken(rawToken: token)
+    }
+    await spawned.value()
+
+    // Identification waited for the sign-out, then signed in.
+    XCTAssertEqual(state.cleanupCount, 1)
+    XCTAssertEqual(VitalClient.identifiedExternalUser, "another-external-user")
+    XCTAssertTrue(VitalClient.status.contains(.signedIn))
+  }
+
+  func testSignOutStartedAfterAuthenticateCallbackWaitsForIdentification() async throws {
+    let token = try rawSignInToken()
+    let state = self.state!
+    let client = self.client!
+    let spawned = SpawnedTask()
+    state.params = nil
+
+    try await VitalClient.identifyExternalUser(externalID) { _ in
+      state.lock.withLock { state.authenticateCount += 1 }
+      spawned.set(Task {
+        // Starts after the callback has returned.
+        try? await Task.sleep(nanoseconds: 200 * NSEC_PER_MSEC)
+        await client.signOut()
+      })
+      return .signInToken(rawToken: token)
+    }
+    await spawned.value()
+
+    // The sign-out ran after identification completed, and fully signed out.
+    XCTAssertEqual(state.cleanupCount, 1)
+    XCTAssertNil(state.params)
+    XCTAssertNil(state.records["vital_jwt_auth"])
+    XCTAssertFalse(VitalClient.status.contains(.signedIn))
+  }
+
   func testIdentifyWithoutSessionBeforeFirstUnlockFailsBeforeAuthenticating() async throws {
     state.params = nil
     state.locked = true
@@ -899,6 +946,20 @@ private final class SessionTestEpochs: @unchecked Sendable {
 
   func append(_ epoch: UUID?) {
     lock.withLock { _values.append(epoch) }
+  }
+}
+
+private final class SpawnedTask: @unchecked Sendable {
+  private let lock = NSLock()
+  private var task: Task<Void, Never>?
+
+  func set(_ task: Task<Void, Never>) {
+    lock.withLock { self.task = task }
+  }
+
+  func value() async {
+    let task = lock.withLock { self.task }
+    await task?.value
   }
 }
 

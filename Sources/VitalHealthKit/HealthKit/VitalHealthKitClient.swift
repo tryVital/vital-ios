@@ -101,6 +101,10 @@ public enum PermissionOutcome: Equatable, Sendable {
   private let backendSyncStateParkingLot = ParkingLot()
   private let connectDisconnectParkingLot = ParkingLot()
 
+  /// `checkBackgroundUpdates` suspends between reading and replacing the observer task.
+  /// Overlapping calls would each register a set of observers.
+  private let backgroundUpdatesParkingLot = ParkingLot()
+
   let configuration: ProtectedBox<Configuration>
 
   private(set) lazy var history = HistoricalBackfillCoordinator(client: self)
@@ -396,6 +400,9 @@ extension VitalHealthKitClient {
   private func checkBackgroundUpdates(isBackgroundEnabled: Bool) async throws {
     guard isBackgroundEnabled else { return }
 
+    try await backgroundUpdatesParkingLot.semaphore.acquire()
+    defer { backgroundUpdatesParkingLot.semaphore.release() }
+
     let state = try await authorizationState(store: self.store)
     let currentTask = self.backgroundDeliveryTask
 
@@ -587,9 +594,11 @@ extension VitalHealthKitClient {
   /// Catches up on work skipped before first unlock: observers that could not be set up because
   /// authorization was undetermined, sync state revalidation, and deferred resource syncs.
   func resumeSyncDeferredUntilUnlock() {
+    // The in-memory configuration outlives sign-out, so check the Core SDK status as well.
     guard
       isProtectedDataAvailable(),
-      self.configuration.isNil() == false
+      self.configuration.isNil() == false,
+      VitalClient.status.contains(.signedIn)
     else {
       return
     }
@@ -1030,6 +1039,9 @@ extension VitalHealthKitClient {
     await store.disableBackgroundDelivery()
 
     // Keep the cancelled scope installed until foreground-visible state is cleared.
+    // Syncs deferred until first unlock belong to the signed-out user.
+    _ = resourcesDeferredUntilUnlock.drain()
+
     await MainActor.run {
       history.reset()
       backgroundDeliveryTask = nil
@@ -1047,8 +1059,10 @@ extension VitalHealthKitClient {
     forceRemoteCheck: Bool = false
   ) async throws -> LocalSyncState {
     // Before first unlock, a missing state would be mistaken for a new connection.
+    // Public callers, e.g. `connect()`, see the same error as other operations before first
+    // unlock. Sync records it as an expected failure.
     guard isProtectedDataAvailable() else {
-      throw ProtectedDataUnavailableError()
+      throw VitalJWTAuthError.keychainInaccessible
     }
 
     // If we have a LocalSyncState with valid TTL, return it.
