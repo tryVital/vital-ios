@@ -124,35 +124,25 @@ struct HistoricalWindowMode: SyncMode {
   /// Records this window as skipped on the pull, then advances past it.
   ///
   /// The pull's final upload reports every skipped window, and the backend marks the pull as failed.
-  /// A skipped window still sends, empty, any progress marker or final upload it owed,
-  /// so the backend can settle the pull. Throws, without advancing, if that upload fails.
+  /// A skipped window never sends its `prioritized_window` success marker: the backend would announce
+  /// the recent window as ready without its data. A skipped oldest window still sends the final
+  /// upload, empty, so the backend can settle the pull. Throws, without advancing, if that upload fails.
   func closeSkippedWindow(_ resource: RemappedVitalResource, failure: WindowFailure) async throws {
     _ = try currentWindow(for: resource)
     try recordSkippedWindow(resource, failure: failure)
-    let pullID = try await registeredPullID(for: resource)
 
     let isFinal = backfill.isFinal && reportsProgress
-    var prioritizedWindow: SDKPrioritizedWindow? = nil
-    if pullID != nil {
-      prioritizedWindow = backfill.prioritizedWindow(done: true, reportsProgress: reportsProgress)
-    }
-
-    let owesUpload = isFinal || prioritizedWindow?.done == true
-    if owesUpload, let payload = Self.emptyHistoricalPayload(for: resource.wrapped) {
-      var skippedWindows: [SDKSkippedWindow]? = nil
-      if isFinal {
-        skippedWindows = reportedSkippedWindows(for: resource, pullID: pullID)
-      }
-
+    if isFinal, let payload = Self.emptyHistoricalPayload(for: resource.wrapped) {
+      let pullID = try await registeredPullID(for: resource)
       try await client.vitalClient.post(
         payload,
         .historical(start: backfill.historyStart, end: backfill.historyEnd),
         .appleHealthKit,
         TimeZone(identifier: backfill.timeZone) ?? .current,
-        isFinal,
-        prioritizedWindow,
+        true,
+        nil,
         pullID,
-        skippedWindows
+        reportedSkippedWindows(for: resource, pullID: pullID)
       )
     }
 

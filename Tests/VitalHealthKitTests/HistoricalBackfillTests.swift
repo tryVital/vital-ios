@@ -614,8 +614,7 @@ final class HistoricalBackfillTests: XCTestCase {
 
       case .historical:
         uploads.append(.historical)
-        // The window's samples are rejected; the skipped window's empty closing upload is not.
-        if prioritizedWindow != nil, data == payload {
+        if prioritizedWindow != nil {
           throw NetworkError(url: nil, headers: [:], statusCode: 422, payload: nil)
         }
       }
@@ -641,11 +640,8 @@ final class HistoricalBackfillTests: XCTestCase {
       XCTAssertEqual(daily.query.lowerBound, cutoff)
       XCTAssertGreaterThanOrEqual(daily.query.upperBound, startedAt)
       XCTAssertLessThanOrEqual(daily.query.upperBound, Date())
-      if attempt < 3 {
-        XCTAssertEqual(uploads, [.daily, .historical])
-      } else {
-        XCTAssertEqual(uploads, [.daily, .historical, .historical])
-      }
+      // The skipped recent window sends no closing upload.
+      XCTAssertEqual(uploads, [.daily, .historical])
       XCTAssertFalse(storage.historicalStageDone(for: resource))
 
       let saved = try XCTUnwrap(storage.historicalBackfill(for: resource))
@@ -1232,15 +1228,9 @@ final class HistoricalBackfillTests: XCTestCase {
       _ = try await client.history.syncHistoricalWindows([])
     }
 
-    // The skipped recent window still closes the prioritized window,
-    // but skipped windows are reported only on the final upload.
-    XCTAssertEqual(uploads.count, 1)
-    let closing = try XCTUnwrap(uploads.first)
-    XCTAssertEqual(closing.data, .summary(.body(BodyPatch(timeZones: [:]))))
-    XCTAssertEqual(closing.pullID, pullID)
-    XCTAssertEqual(closing.marker?.done, true)
-    XCTAssertFalse(closing.final)
-    XCTAssertNil(closing.skippedWindows)
+    // The skipped recent window never sends its success marker, which would announce
+    // the recent window as ready without its data. Skipped windows wait for the final upload.
+    XCTAssertTrue(uploads.isEmpty)
 
     let advanced = try XCTUnwrap(storage.historicalBackfill(for: resource))
     XCTAssertEqual(advanced.windowEnd, recent.windowStart)
@@ -1250,8 +1240,10 @@ final class HistoricalBackfillTests: XCTestCase {
     _ = try await client.history.syncHistoricalWindows([])
     XCTAssertTrue(storage.historicalStageDone(for: resource))
 
+    XCTAssertTrue(uploads.allSatisfy { $0.marker == nil })
     let final = try XCTUnwrap(uploads.last)
     XCTAssertTrue(final.final)
+    XCTAssertEqual(final.pullID, pullID)
     let skipped = try XCTUnwrap(final.skippedWindows)
     XCTAssertEqual(skipped.count, 1)
     XCTAssertEqual(skipped.first?.startDate, recent.windowStart)
@@ -1280,6 +1272,7 @@ final class HistoricalBackfillTests: XCTestCase {
 
     XCTAssertEqual(uploads.map(\.final), [true])
     XCTAssertEqual(uploads.first?.data, .summary(.body(BodyPatch(timeZones: [:]))))
+    XCTAssertNil(uploads.first?.marker)
     XCTAssertEqual(uploads.first?.skippedWindows?.map(\.errorType), ["healthkit_invalid_argument"])
     XCTAssertTrue(storage.historicalStageDone(for: resource))
   }
@@ -1367,6 +1360,7 @@ final class HistoricalBackfillTests: XCTestCase {
     var reads = 0
     let (client, storage, _) = try windowFailureClient(
       EncodingError.invalidValue(Double.nan, .init(codingPath: [], debugDescription: "NaN")),
+      days: 20,
       read: { reads += 1 },
       upload: { _ in
         uploadAttempts += 1
@@ -1377,6 +1371,7 @@ final class HistoricalBackfillTests: XCTestCase {
     )
     let resource = VitalHealthKitStore.remapResource(.body)
     let skipped = try XCTUnwrap(storage.historicalBackfill(for: resource))
+    XCTAssertTrue(skipped.isFinal)
 
     for _ in 1...3 {
       _ = try await client.history.syncHistoricalWindows([])
@@ -1390,12 +1385,10 @@ final class HistoricalBackfillTests: XCTestCase {
 
     _ = try await client.history.syncHistoricalWindows([])
     XCTAssertEqual(uploadAttempts, 2)
-    let advanced = try XCTUnwrap(storage.historicalBackfill(for: resource))
-    XCTAssertEqual(advanced.windowEnd, skipped.windowStart)
+    XCTAssertTrue(storage.historicalStageDone(for: resource))
 
     // Retrying the upload did not read the skipped window again, nor record it twice.
-    // The next window was read once.
-    XCTAssertEqual(reads, 4)
+    XCTAssertEqual(reads, 3)
     XCTAssertEqual(storage.historicalPull(for: .body)?.skippedWindows.count, 1)
   }
 
@@ -1419,6 +1412,7 @@ final class HistoricalBackfillTests: XCTestCase {
     let (client, storage, _) = try windowFailureClient(
       EncodingError.invalidValue(Double.nan, .init(codingPath: [], debugDescription: "NaN")),
       resource: .workoutStream,
+      days: 20,
       upload: { uploads.append($0) }
     )
 
