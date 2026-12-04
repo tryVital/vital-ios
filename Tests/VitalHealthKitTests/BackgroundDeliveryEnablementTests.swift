@@ -1,5 +1,6 @@
 import XCTest
 import HealthKit
+import UIKit
 
 @_spi(VitalSDKInternals) @testable import VitalCore
 @testable import VitalHealthKit
@@ -43,12 +44,7 @@ final class BackgroundDeliveryEnablementTests: XCTestCase {
 
   func testClientRetriesOnlyFailedSampleTypes() {
     let attempts = EnablementAttempts(failingOnce: stepCount)
-    var store = VitalHealthKitStore.debug
-    store.enableBackgroundDelivery = { type, _, completion in
-      let succeeded = attempts.attempt(type)
-      completion(succeeded, nil)
-    }
-    let client = VitalHealthKitClient(configuration: .init(value: .init()), store: store, storage: .init(storage: .debug))
+    let client = makeClient(attempts: attempts)
 
     client.enableBackgroundDelivery(for: [stepCount, heartRate])
     XCTAssertEqual(client.backgroundDeliveryEnablement.failures, [stepCount])
@@ -61,6 +57,110 @@ final class BackgroundDeliveryEnablementTests: XCTestCase {
     // Nothing left to retry.
     client.retryFailedBackgroundDeliveryEnablement()
     XCTAssertEqual(attempts.count(for: stepCount), 2)
+  }
+
+  func testErrorIsAFailureEvenIfReportedAsSuccess() {
+    var store = VitalHealthKitStore.debug
+    store.enableBackgroundDelivery = { _, _, completion in
+      completion(true, NSError(domain: "test", code: 1))
+    }
+    let client = VitalHealthKitClient(configuration: .init(value: .init()), store: store, storage: .init(storage: .debug))
+
+    client.enableBackgroundDelivery(for: [stepCount])
+    XCTAssertEqual(client.backgroundDeliveryEnablement.failures, [stepCount])
+  }
+
+  func testRetryDoesNothingWhenBackgroundDeliveryIsOff() {
+    let attempts = EnablementAttempts(failingOnce: stepCount)
+    let client = makeClient(attempts: attempts)
+
+    client.enableBackgroundDelivery(for: [stepCount])
+    client.backgroundDeliveryEnabled.set(value: false)
+
+    client.retryFailedBackgroundDeliveryEnablement()
+    XCTAssertEqual(attempts.count(for: stepCount), 1)
+  }
+
+  func testReconfiguringForgetsFailuresOfPreviousSampleTypes() {
+    let attempts = EnablementAttempts(failingOnce: stepCount)
+    let client = makeClient(attempts: attempts)
+
+    client.enableBackgroundDelivery(for: [stepCount])
+    XCTAssertEqual(client.backgroundDeliveryEnablement.failures, [stepCount])
+
+    // Step count is no longer observed.
+    client.enableBackgroundDeliveryAfresh(for: [heartRate])
+    XCTAssertEqual(client.backgroundDeliveryEnablement.failures, [])
+
+    client.retryFailedBackgroundDeliveryEnablement()
+    XCTAssertEqual(attempts.count(for: stepCount), 1)
+  }
+
+  func testSignOutForgetsFailuresBeforeDisablingDelivery() async {
+    let attempts = EnablementAttempts(failingOnce: stepCount)
+    let failuresWhenDisabling = FailuresSnapshot()
+    var store = VitalHealthKitStore.debug
+    store.enableBackgroundDelivery = { type, _, completion in
+      completion(attempts.attempt(type), nil)
+    }
+    store.disableBackgroundDelivery = {
+      failuresWhenDisabling.capture()
+    }
+
+    let client = VitalHealthKitClient(configuration: .init(value: .init()), store: store, storage: .init(storage: .debug))
+    client.backgroundDeliveryEnabled.set(value: true)
+    failuresWhenDisabling.enablement = client.backgroundDeliveryEnablement
+
+    client.enableBackgroundDelivery(for: [stepCount])
+    XCTAssertEqual(client.backgroundDeliveryEnablement.failures, [stepCount])
+
+    await client.resetAutoSync()
+
+    // A retry racing with sign-out finds nothing to re-enable.
+    XCTAssertEqual(failuresWhenDisabling.value, [])
+    XCTAssertEqual(client.backgroundDeliveryEnablement.failures, [])
+  }
+
+  func testProtectedDataBecomingAvailableRetries() {
+    let attempts = EnablementAttempts(failingOnce: stepCount)
+    let client = makeClient(attempts: attempts)
+    let notificationCenter = NotificationCenter()
+    client.retryBackgroundDeliveryEnablementOnUnlock(notificationCenter: notificationCenter)
+
+    client.enableBackgroundDelivery(for: [stepCount])
+    notificationCenter.post(name: UIApplication.protectedDataDidBecomeAvailableNotification, object: nil)
+
+    XCTAssertEqual(attempts.count(for: stepCount), 2)
+    XCTAssertEqual(client.backgroundDeliveryEnablement.failures, [])
+  }
+
+  private func makeClient(attempts: EnablementAttempts) -> VitalHealthKitClient {
+    var store = VitalHealthKitStore.debug
+    store.enableBackgroundDelivery = { type, _, completion in
+      let succeeded = attempts.attempt(type)
+      completion(succeeded, nil)
+    }
+
+    let client = VitalHealthKitClient(configuration: .init(value: .init()), store: store, storage: .init(storage: .debug))
+    client.backgroundDeliveryEnabled.set(value: true)
+    return client
+  }
+}
+
+/// Captures the recorded failures at the moment background delivery is disabled.
+private final class FailuresSnapshot: @unchecked Sendable {
+  private let lock = NSLock()
+  private var _value: Set<HKSampleType>?
+
+  var enablement: BackgroundDeliveryEnablement?
+
+  var value: Set<HKSampleType>? {
+    lock.withLock { _value }
+  }
+
+  func capture() {
+    let failures = enablement?.failures
+    lock.withLock { _value = failures }
   }
 }
 
