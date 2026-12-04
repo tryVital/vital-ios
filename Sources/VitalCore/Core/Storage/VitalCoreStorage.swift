@@ -24,45 +24,59 @@ public struct VitalBackStorage {
   
   public static let live: VitalBackStorage = {
 
-    let userDefaults = UserDefaults(suiteName: "tryVital")!
+    let suiteName = "tryVital"
+    let userDefaults = UserDefaults(suiteName: suiteName)!
     
     let defaultValue: [String: String] = [:]
     userDefaults.register(defaults: defaultValue)
+
+    // Every access first repeats a clear that was made before first unlock, if any.
+    let deferredClean = DeferredDefaultsClean(userDefaults: userDefaults, suiteName: suiteName)
     
     let generateKey: (String, Provider.Slug) -> String = { userId, provider in
       return "\(userId)-\(provider.rawValue)"
     }
     
     return .init { userId, provider in
+      deferredClean.performIfNeeded()
       let key = generateKey(userId, provider)
       return userDefaults.bool(forKey: key)
 
     } storeConnectedSource: { userId, provider in
+      deferredClean.performIfNeeded()
       let key = generateKey(userId, provider)
       userDefaults.set(true, forKey: key)
 
     } flagResource: { resource in
+      deferredClean.performIfNeeded()
       userDefaults.set(true, forKey: resource.storageWriteKey)
 
     } isResourceFlagged: { resource in
+      deferredClean.performIfNeeded()
       let keys = resource.storageReadKeys
       return keys.contains(where: userDefaults.bool(forKey:))
 
     } store: { data, key in
+      deferredClean.performIfNeeded()
       userDefaults.set(data, forKey: key)
     } read: { key in
-      userDefaults.data(forKey: key)
+      deferredClean.performIfNeeded()
+      return userDefaults.data(forKey: key)
     } storeDouble: { value, key in
+      deferredClean.performIfNeeded()
       userDefaults.set(value, forKey: key)
     } readDouble: { key in
-      userDefaults.double(forKey: key)
+      deferredClean.performIfNeeded()
+      return userDefaults.double(forKey: key)
     } storeDate: { date, key in
+      deferredClean.performIfNeeded()
       // Use Date's native reference interval for a bit-exact round trip. Adding the 1970
       // offset can lose the last bit, and historical cursors compare dates exactly with HealthKit.
       let bits = date.timeIntervalSinceReferenceDate.bitPattern.littleEndian
       let data = withUnsafeBytes(of: bits) { Data($0) }
       userDefaults.set(data, forKey: key)
     } readDate: { key in
+      deferredClean.performIfNeeded()
       if let data = userDefaults.data(forKey: key) {
         guard data.count == MemoryLayout<UInt64>.size else {
           return nil
@@ -81,11 +95,13 @@ public struct VitalBackStorage {
 
       return Date(timeIntervalSince1970: value)
     } remove: { key in
+      deferredClean.performIfNeeded()
       userDefaults.removeObject(forKey: key)
     } clean: {
-      userDefaults.removePersistentDomain(forName: "tryVital")
+      deferredClean.clean()
     } dump: {
-      userDefaults.persistentDomain(forName: "tryVital") ?? [:]
+      deferredClean.performIfNeeded()
+      return userDefaults.persistentDomain(forName: suiteName) ?? [:]
     }
   }()
 

@@ -15,6 +15,7 @@ final class VitalJWTSessionTests: XCTestCase {
   private var previousStartupStorage: SDKStartupParamsStorage!
   private var previousLegacyJWTGistStorage: LegacyJWTGistStorage!
   private var previousSignOutEpochStorage: SignOutEpochStorage!
+  private var previousIsProtectedDataAvailable: (() -> Bool)!
   private var previousClient: VitalClient!
   private var session: URLSession!
   private var auth: VitalJWTAuth!
@@ -26,6 +27,7 @@ final class VitalJWTSessionTests: XCTestCase {
     previousStartupStorage = Current.startupParamsStorage
     previousLegacyJWTGistStorage = Current.legacyJWTGistStorage
     previousSignOutEpochStorage = Current.signOutEpochStorage
+    previousIsProtectedDataAvailable = Current.isProtectedDataAvailable
     previousClient = VitalClient.sharedNoAutoConfig
     state = SessionTestState()
     let state = self.state!
@@ -59,6 +61,8 @@ final class VitalJWTSessionTests: XCTestCase {
     Current.signOutEpochStorage = SignOutEpochStorage()
     Current.signOutEpochStorage.get = { state.lock.withLock { state.signOutEpoch } }
     Current.signOutEpochStorage.set = { value in state.lock.withLock { state.signOutEpoch = value } }
+    // A locked Keychain simulates the device before first unlock.
+    Current.isProtectedDataAvailable = { state.lock.withLock { !state.locked } }
     let configuration = URLSessionConfiguration.ephemeral
     configuration.protocolClasses = [SessionTestURLProtocol.self]
     session = URLSession(configuration: configuration)
@@ -88,6 +92,7 @@ final class VitalJWTSessionTests: XCTestCase {
     Current.startupParamsStorage = previousStartupStorage
     Current.legacyJWTGistStorage = previousLegacyJWTGistStorage
     Current.signOutEpochStorage = previousSignOutEpochStorage
+    Current.isProtectedDataAvailable = previousIsProtectedDataAvailable
   }
 
   func testMissingRecordSameExternalUserSignsOutAndExchangesAgain() async throws {
@@ -112,22 +117,56 @@ final class VitalJWTSessionTests: XCTestCase {
     XCTAssertTrue(VitalClient.status.contains(.signedIn))
   }
 
-  func testLockedKeychainReportsExplicitErrorWithoutCleanup() async throws {
+  func testLockedKeychainSameExternalUserIsNoOp() async throws {
     try seedRecord()
     let original = state.records
     state.locked = true
     XCTAssertTrue(VitalClient.status.contains(.signedIn))
     XCTAssertEqual(VitalClient.currentUserId, sdkUserID.uuidString)
-    do {
-      try await identify()
-      XCTFail("Expected inaccessible keychain error")
-    } catch {
-      XCTAssertEqual(error as? VitalJWTAuthError, .keychainInaccessible)
-    }
+
+    try await identify()
+
     XCTAssertEqual(state.records, original)
     XCTAssertEqual(state.cleanupCount, 0)
     XCTAssertEqual(state.authenticateCount, 0)
     XCTAssertEqual(VitalClient.identifiedExternalUser, externalID)
+    XCTAssertTrue(VitalClient.status.contains(.signedIn))
+  }
+
+  func testLockedKeychainDifferentExternalUserReportsExplicitErrorWithoutCleanup() async throws {
+    try seedRecord()
+    let original = state.records
+    state.locked = true
+
+    do {
+      try await identify(externalUserId: "another-external-user")
+      XCTFail("Expected inaccessible keychain error")
+    } catch {
+      XCTAssertEqual(error as? VitalJWTAuthError, .keychainInaccessible)
+    }
+
+    XCTAssertEqual(state.records, original)
+    XCTAssertEqual(state.cleanupCount, 0)
+    XCTAssertEqual(state.authenticateCount, 0)
+    XCTAssertEqual(VitalClient.identifiedExternalUser, externalID)
+  }
+
+  func testSignOutFromAuthenticateCallbackDoesNotDeadlock() async throws {
+    try seedRecord()
+    let token = try rawSignInToken()
+    let state = self.state!
+    let client = self.client!
+
+    try await VitalClient.identifyExternalUser("another-external-user") { _ in
+      state.lock.withLock { state.authenticateCount += 1 }
+      await client.signOut()
+      return .signInToken(rawToken: token)
+    }
+
+    XCTAssertEqual(state.authenticateCount, 1)
+    XCTAssertEqual(state.cleanupCount, 1)
+    XCTAssertEqual(VitalClient.identifiedExternalUser, "another-external-user")
+    XCTAssertTrue(VitalClient.status.contains(.signedIn))
   }
 
   func testExistingJWTStartupParamsConfigureWhileKeychainIsLocked() async throws {
@@ -140,12 +179,8 @@ final class VitalJWTSessionTests: XCTestCase {
     XCTAssertEqual(client.configuration.value?.authStrategy, .jwt(sdkEnvironment))
     XCTAssertEqual(state.params?.userId, sdkUserID)
     XCTAssertTrue(VitalClient.status.contains(.configured))
-    do {
-      try await identify()
-      XCTFail("Expected inaccessible keychain error")
-    } catch {
-      XCTAssertEqual(error as? VitalJWTAuthError, .keychainInaccessible)
-    }
+    // Same external user: a no-op until the session can be verified.
+    try await identify()
     XCTAssertEqual(state.cleanupCount, 0)
     XCTAssertEqual(state.deleteCount, 0)
     XCTAssertEqual(state.authenticateCount, 0)
@@ -289,13 +324,10 @@ final class VitalJWTSessionTests: XCTestCase {
     VitalClient.automaticConfiguration()
     XCTAssertEqual(state.params?.userId, sdkUserID)
     XCTAssertEqual(client.configuration.value?.authStrategy, .jwt(sdkEnvironment))
-    do {
-      try await identify()
-      XCTFail("Expected inaccessible keychain error")
-    } catch {
-      XCTAssertEqual(error as? VitalJWTAuthError, .keychainInaccessible)
-    }
+    // Same external user: a no-op until the session can be verified.
+    try await identify()
     XCTAssertEqual(state.cleanupCount, 0)
+    XCTAssertEqual(state.authenticateCount, 0)
 
     state.lock.withLock { state.locked = false }
     NotificationCenter.default.post(name: UIApplication.protectedDataDidBecomeAvailableNotification, object: nil)
@@ -451,9 +483,63 @@ final class VitalJWTSessionTests: XCTestCase {
     }
 
     XCTAssertEqual(state.cleanupCount, 0)
+    // Failed before asking the app for a sign-in token.
+    XCTAssertEqual(state.authenticateCount, 0)
     XCTAssertEqual(state.params?.userId, apiKeyParams.userId)
     XCTAssertEqual(state.params?.authStrategy, .apiKey("test-key", sdkEnvironment))
     XCTAssertEqual(client.configuration.value?.authStrategy, .apiKey("test-key", sdkEnvironment))
+  }
+
+  func testDeprecatedSignInWithoutSessionBeforeFirstUnlockFailsBeforeExchange() async throws {
+    state.params = nil
+    state.locked = true
+    let exchanges = SessionTestEventCount()
+    SessionTestURLProtocol.handler = { protocolInstance in
+      exchanges.lock.withLock { exchanges.value += 1 }
+      protocolInstance.respond(status: 200, body: Self.exchangeResponse)
+    }
+
+    do {
+      try await VitalClient.signIn(withRawToken: try rawSignInToken())
+      XCTFail("Expected inaccessible keychain error")
+    } catch {
+      XCTAssertEqual(error as? VitalJWTAuthError, .keychainInaccessible)
+    }
+
+    XCTAssertEqual(exchanges.lock.withLock { exchanges.value }, 0)
+    XCTAssertNil(state.params)
+  }
+
+  func testIdentifyWithoutSessionBeforeFirstUnlockFailsBeforeAuthenticating() async throws {
+    state.params = nil
+    state.locked = true
+
+    do {
+      try await identify()
+      XCTFail("Expected inaccessible keychain error")
+    } catch {
+      XCTAssertEqual(error as? VitalJWTAuthError, .keychainInaccessible)
+    }
+
+    XCTAssertEqual(state.authenticateCount, 0)
+    XCTAssertEqual(state.cleanupCount, 0)
+    XCTAssertNil(state.params)
+  }
+
+  func testAPIKeySameExternalUserBeforeFirstUnlockIsNoOp() async throws {
+    let apiKeyParams = SDKStartupParams(
+      externalUserId: externalID,
+      userId: UUID(),
+      authStrategy: .apiKey("test-key", sdkEnvironment)
+    )
+    state.params = apiKeyParams
+    state.locked = true
+
+    try await identify()
+
+    XCTAssertEqual(state.authenticateCount, 0)
+    XCTAssertEqual(state.cleanupCount, 0)
+    XCTAssertEqual(state.params?.userId, apiKeyParams.userId)
   }
 
   func testLockedKeychainKeepsAPIKeySessionOnDeprecatedSignIn() async throws {
@@ -753,10 +839,10 @@ final class VitalJWTSessionTests: XCTestCase {
     XCTAssertEqual(state.cleanupCount, 1)
   }
 
-  private func identify() async throws {
+  private func identify(externalUserId: String? = nil) async throws {
     let token = try rawSignInToken()
     let state = self.state!
-    try await VitalClient.identifyExternalUser(externalID) { _ in
+    try await VitalClient.identifyExternalUser(externalUserId ?? externalID) { _ in
       state.lock.withLock { state.authenticateCount += 1 }
       return .signInToken(rawToken: token)
     }
