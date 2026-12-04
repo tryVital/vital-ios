@@ -435,7 +435,7 @@ final class HistoricalBackfillCoordinator {
     }
 
     switch response.errorType {
-    case "historical_pull_superseded", "historical_stage_not_registered", "idempotency_key_conflicted":
+    case "sdk_historical_pull_superseded", "sdk_historical_stage_not_registered", "idempotency_key_conflicted":
       return true
     default:
       return false

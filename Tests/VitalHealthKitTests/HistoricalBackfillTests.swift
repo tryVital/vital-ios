@@ -920,7 +920,7 @@ final class HistoricalBackfillTests: XCTestCase {
       uploads.append((pullID, final))
       if prioritizedWindow == nil && !rejected {
         rejected = true
-        throw historicalConflict("historical_pull_superseded")
+        throw historicalConflict("sdk_historical_pull_superseded")
       }
     }
     let client = VitalHealthKitClient(
@@ -1584,7 +1584,7 @@ final class HistoricalBackfillTests: XCTestCase {
         throw URLError(.notConnectedToInternet)
       default:
         // The pull was already replaced: drop it without registering again.
-        throw historicalConflict("historical_pull_superseded")
+        throw historicalConflict("sdk_historical_pull_superseded")
       }
     }
     let resource = VitalHealthKitStore.remapResource(.body)
@@ -1805,7 +1805,7 @@ final class HistoricalBackfillTests: XCTestCase {
   }
 
   func testCodedConflictsRegisterAgainWithANewKey() async throws {
-    for errorType in ["historical_pull_superseded", "historical_stage_not_registered", "idempotency_key_conflicted"] {
+    for errorType in ["sdk_historical_pull_superseded", "sdk_historical_stage_not_registered", "idempotency_key_conflicted"] {
       let storage = VitalHealthKitStorage(storage: .debug)
       try storage.setLocalSyncState(state())
       var keys: [UUID] = []
@@ -1869,7 +1869,7 @@ final class HistoricalBackfillTests: XCTestCase {
         uploads.append(upload)
         if !rejected {
           rejected = true
-          throw historicalConflict("historical_pull_superseded")
+          throw historicalConflict("sdk_historical_pull_superseded")
         }
       }
     )
