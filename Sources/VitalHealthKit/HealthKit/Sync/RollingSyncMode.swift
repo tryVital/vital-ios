@@ -73,7 +73,7 @@ struct RollingSyncMode: SyncMode {
     }
 
     let instruction = SyncInstruction(stage: .historical, query: query)
-    _ = try await client.beginHistoricalStage(resource, query: query, state: state)
+    _ = try await client.beginHistoricalStage(resource, query: query)
 
     return (instruction, state)
   }

@@ -26,7 +26,7 @@ struct HistoricalWindowMode: SyncMode {
 
     if !window.isRegistered {
       let query = backfill.historyStart ..< backfill.historyEnd
-      let pullID = try await client.beginHistoricalStage(resource, query: query, state: state)
+      let pullID = try await client.beginHistoricalStage(resource, query: query)
       window = try currentWindow(for: resource)
       window.isRegistered = true
       window.pullID = pullID

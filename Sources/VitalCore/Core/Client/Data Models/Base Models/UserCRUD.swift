@@ -159,16 +159,14 @@ public struct UserSDKSyncStateBody: Encodable {
 
 @_spi(VitalSDKInternals)
 public struct UserSDKHistoricalStageBeginBody: Encodable {
-  public let supportsHistoricalProgress: Bool
   public let rangeStart: Date
   public let rangeEnd: Date
   public let backfillType: BackfillType
 
-  public init(rangeStart: Date, rangeEnd: Date, backfillType: BackfillType, supportsHistoricalProgress: Bool = false) {
+  public init(rangeStart: Date, rangeEnd: Date, backfillType: BackfillType) {
     self.rangeStart = rangeStart
     self.rangeEnd = rangeEnd
     self.backfillType = backfillType
-    self.supportsHistoricalProgress = supportsHistoricalProgress
   }
 }
 

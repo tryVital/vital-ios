@@ -310,8 +310,9 @@ final class HistoricalBackfillCoordinator {
         continue
       }
 
-      // A 409 is transient. Clear the registration so the next attempt registers a new pull.
-      if let error = error as? NetworkError, error.statusCode == 409 {
+      // The backend no longer tracks our pull. This is transient:
+      // clear the registration so the next attempt registers a new pull.
+      if requiresHistoricalRegistration(error) {
         window.isRegistered = false
         window.pullID = nil
         try storage.setHistoricalBackfill(window, for: resource)
@@ -336,6 +337,24 @@ final class HistoricalBackfillCoordinator {
     }
   }
 
+  private func requiresHistoricalRegistration(_ error: Error) -> Bool {
+    guard
+      let error = error as? NetworkError,
+      error.statusCode == 409,
+      let payload = error.payload,
+      let response = try? JSONDecoder().decode(HistoricalConflictResponse.self, from: payload)
+    else {
+      return false
+    }
+
+    switch response.errorType {
+    case "historical_pull_superseded", "historical_stage_not_registered":
+      return true
+    default:
+      return false
+    }
+  }
+
   /// Only failures that are unlikely to resolve on retry count toward abandoning a window.
   private func isPermanentWindowFailure(_ error: Error) -> Bool {
     if error is CancellationError || error is URLError || error is TimeoutError {
@@ -349,7 +368,7 @@ final class HistoricalBackfillCoordinator {
     // VitalCore's HTTP response validators expose the status as NetworkError.
     if let error = error as? NetworkError {
       let status = error.statusCode
-      return status != 409 && status != 429 && !(500..<600).contains(status)
+      return status != 429 && !(500..<600).contains(status)
     }
 
     return true
@@ -384,5 +403,13 @@ final class HistoricalBackfillCoordinator {
     }
 
     return lhs.resource.wrapped.priority < rhs.resource.wrapped.priority
+  }
+}
+
+private struct HistoricalConflictResponse: Decodable {
+  let errorType: String?
+
+  enum CodingKeys: String, CodingKey {
+    case errorType = "error_type"
   }
 }

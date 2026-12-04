@@ -502,15 +502,14 @@ extension VitalHealthKitClient {
 
   func beginHistoricalStage(
     _ resource: RemappedVitalResource,
-    query: Range<Date>,
-    state: LocalSyncState
+    query: Range<Date>
   ) async throws -> UUID? {
+    // The backend opts in to historical progress by the x-vital-ios-sdk-version header.
     try await vitalClient.sdkStartHistoricalStage(
       UserSDKHistoricalStageBeginBody(
         rangeStart: query.lowerBound,
         rangeEnd: query.upperBound,
-        backfillType: resource.wrapped.backfillType,
-        supportsHistoricalProgress: state.sampleQueryHistory
+        backfillType: resource.wrapped.backfillType
       )
     )
   }

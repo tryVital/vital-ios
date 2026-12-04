@@ -252,7 +252,6 @@ final class HistoricalBackfillTests: XCTestCase {
     }
     var registrations: [UserSDKHistoricalStageBeginBody] = []
     backend.sdkStartHistoricalStage = { body in
-      XCTAssertTrue(body.supportsHistoricalProgress)
       XCTAssertFalse(windows.contains { $0.0.backfillType == body.backfillType })
       registrations.append(body)
       return pullIDs[body.backfillType]
@@ -338,7 +337,6 @@ final class HistoricalBackfillTests: XCTestCase {
       }
     }
     backend.sdkStartHistoricalStage = { body in
-      XCTAssertTrue(body.supportsHistoricalProgress)
       registrations += 1
       return nil
     }
@@ -373,7 +371,6 @@ final class HistoricalBackfillTests: XCTestCase {
       uploads.append((final, prioritizedWindow?.done == true))
     }
     backend.sdkStartHistoricalStage = { body in
-      XCTAssertTrue(body.supportsHistoricalProgress)
       return nil
     }
     let client = VitalHealthKitClient(configuration: .init(value: .init()), store: store, storage: storage, vitalClient: backend)
@@ -406,7 +403,6 @@ final class HistoricalBackfillTests: XCTestCase {
       throw URLError(.networkConnectionLost)
     }
     backend.sdkStartHistoricalStage = { body in
-      XCTAssertTrue(body.supportsHistoricalProgress)
       return nil
     }
     let client = VitalHealthKitClient(configuration: .init(value: .init()), store: store, storage: storage, vitalClient: backend)
@@ -706,7 +702,6 @@ final class HistoricalBackfillTests: XCTestCase {
       }
       var backend = VitalClientProtocol.debug
       backend.sdkStartHistoricalStage = { body in
-        XCTAssertTrue(body.supportsHistoricalProgress)
         return nil
       }
       let client = VitalHealthKitClient(configuration: .init(value: .init()), store: store, storage: storage, vitalClient: backend)
@@ -800,7 +795,6 @@ final class HistoricalBackfillTests: XCTestCase {
     var failUpload = true
     var backend = VitalClientProtocol.debug
     backend.sdkStartHistoricalStage = { body in
-      XCTAssertTrue(body.supportsHistoricalProgress)
       return nil
     }
     backend.post = { _, _, _, _, _, _, _ in if failUpload { throw URLError(.networkConnectionLost) } }
@@ -859,7 +853,7 @@ final class HistoricalBackfillTests: XCTestCase {
       uploads.append((pullID, final))
       if prioritizedWindow == nil && !rejected {
         rejected = true
-        throw NetworkError(url: nil, headers: [:], statusCode: 409, payload: nil)
+        throw historicalConflict("historical_pull_superseded")
       }
     }
     let client = VitalHealthKitClient(
@@ -898,6 +892,48 @@ final class HistoricalBackfillTests: XCTestCase {
     XCTAssertEqual(completed.pullID, replacementID)
     XCTAssertEqual(completed.failedAttempts, 0)
     XCTAssertTrue(storage.historicalStageDone(for: resource))
+  }
+
+  @MainActor
+  func testUncodedConflictCountsAsWindowFailureAndKeepsRegistration() async throws {
+    let previous = AppStateTracker.shared.state.status
+    AppStateTracker.shared.transition(to: .background)
+    defer { AppStateTracker.shared.transition(to: previous) }
+
+    let storage = VitalHealthKitStorage(storage: .debug)
+    try storage.setLocalSyncState(state())
+    let resource = VitalHealthKitStore.remapResource(.body)
+    let pullID = UUID()
+
+    var store = VitalHealthKitStore.debug
+    store.authorizationState = { _ in ([.body: true], [:], []) }
+    store.readResource = { _, _, _, _ in (nil, []) }
+
+    var registrations = 0
+    var backend = VitalClientProtocol.debug
+    backend.sdkStartHistoricalStage = { _ in
+      registrations += 1
+      return pullID
+    }
+    backend.post = { _, _, _, _, _, prioritizedWindow, _ in
+      if prioritizedWindow == nil {
+        throw historicalConflict(nil)
+      }
+    }
+    let client = VitalHealthKitClient(
+      configuration: .init(value: .init()),
+      store: store,
+      storage: storage,
+      vitalClient: backend
+    )
+
+    let finished = try await client.history.syncHistoricalWindows([])
+    XCTAssertFalse(finished)
+    XCTAssertEqual(registrations, 1)
+    let pending = try XCTUnwrap(storage.historicalBackfill(for: resource))
+    XCTAssertTrue(pending.isRegistered)
+    XCTAssertEqual(pending.pullID, pullID)
+    XCTAssertEqual(pending.failedAttempts, 1)
   }
 
   func testFailingResourceDoesNotBlockOtherHistoryAndRetriesNextSync() async throws {
@@ -1256,7 +1292,6 @@ final class HistoricalBackfillTests: XCTestCase {
     }
     var backend = VitalClientProtocol.debug
     backend.sdkStartHistoricalStage = { body in
-      XCTAssertFalse(body.supportsHistoricalProgress)
       return UUID()
     }
     backend.post = { _, _, _, _, final, prioritizedWindow, pullID in
@@ -1310,4 +1345,11 @@ final class HistoricalBackfillTests: XCTestCase {
     client.history.appStateDidChange()
     await waitUntil { storage.historicalStageDone(for: resource) }
   }
+}
+
+private func historicalConflict(_ errorType: String?) -> NetworkError {
+  var body: [String: String] = ["detail": "Historical pull conflict"]
+  body["error_type"] = errorType
+  let payload = try! JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
+  return NetworkError(url: nil, headers: [:], statusCode: 409, payload: payload)
 }
