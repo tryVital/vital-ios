@@ -162,10 +162,11 @@ public struct UserSDKHistoricalStageBeginBody: Encodable {
   public let rangeStart: Date
   public let rangeEnd: Date
   public let backfillType: BackfillType
-  /// Identifies the pull. Registering again with the same key returns the same pull.
-  public let idempotencyKey: UUID
+  /// Identifies a tracked pull. Registering again with the same key returns the same pull.
+  /// `nil` registers an untracked pull, as SDKs before historical progress did.
+  public let idempotencyKey: UUID?
 
-  public init(rangeStart: Date, rangeEnd: Date, backfillType: BackfillType, idempotencyKey: UUID) {
+  public init(rangeStart: Date, rangeEnd: Date, backfillType: BackfillType, idempotencyKey: UUID?) {
     self.rangeStart = rangeStart
     self.rangeEnd = rangeEnd
     self.backfillType = backfillType

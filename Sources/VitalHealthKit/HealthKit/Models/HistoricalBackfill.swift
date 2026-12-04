@@ -1,4 +1,3 @@
-import CryptoKit
 import Foundation
 import VitalCore
 
@@ -179,25 +178,6 @@ struct HistoricalPull: Codable, Equatable {
     historyEnd = try container.decode(Date.self, forKey: .historyEnd)
     idempotencyKey = try container.decodeIfPresent(UUID.self, forKey: .idempotencyKey) ?? UUID()
     pullID = try container.decodeIfPresent(UUID.self, forKey: .pullID)
-  }
-
-  /// The legacy single-query stage stores no pull, so it derives its key from what it registers:
-  /// registering the same backfill type and range again is idempotent.
-  static func legacyIdempotencyKey(_ backfillType: BackfillType, query: Range<Date>) -> UUID {
-    let start = query.lowerBound.timeIntervalSinceReferenceDate.bitPattern
-    let end = query.upperBound.timeIntervalSinceReferenceDate.bitPattern
-    let name = "\(backfillType.rawValue)/\(start)/\(end)"
-    let digest = Array(SHA256.hash(data: Data(name.utf8)))
-
-    var bytes = Array(digest.prefix(16))
-    // RFC 4122 name-based layout: version 5 (SHA-based), variant 1.
-    bytes[6] = (bytes[6] & 0x0F) | 0x50
-    bytes[8] = (bytes[8] & 0x3F) | 0x80
-
-    return UUID(uuid: (
-      bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-      bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
-    ))
   }
 }
 

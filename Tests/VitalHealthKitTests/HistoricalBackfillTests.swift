@@ -406,7 +406,11 @@ final class HistoricalBackfillTests: XCTestCase {
     var backend = VitalClientProtocol.debug
     backend.sdkStartHistoricalStage = { body in
       registrations += 1
-      keys.append(body.idempotencyKey)
+      // The windowed path always registers a tracked pull.
+      XCTAssertNotNil(body.idempotencyKey)
+      if let key = body.idempotencyKey {
+        keys.append(key)
+      }
       return trackedID
     }
     backend.post = { _, _, _, _, _, prioritizedWindow, pullID in
@@ -1486,7 +1490,11 @@ final class HistoricalBackfillTests: XCTestCase {
       storage: storage,
       authorized: [.workout],
       register: { body in
-        keys.append(body.idempotencyKey)
+        // The windowed path always registers a tracked pull.
+        XCTAssertNotNil(body.idempotencyKey)
+        if let key = body.idempotencyKey {
+          keys.append(key)
+        }
         return pullID
       },
       upload: { uploads.append($0) }
@@ -1510,7 +1518,11 @@ final class HistoricalBackfillTests: XCTestCase {
         storage: storage,
         authorized: [.workout],
         register: { body in
-          keys.append(body.idempotencyKey)
+          // The windowed path always registers a tracked pull.
+          XCTAssertNotNil(body.idempotencyKey)
+          if let key = body.idempotencyKey {
+            keys.append(key)
+          }
           return UUID()
         },
         upload: { upload in
@@ -1549,7 +1561,11 @@ final class HistoricalBackfillTests: XCTestCase {
       authorized: [.workout, .workoutStream],
       register: { body in
         registrations += 1
-        keys.append(body.idempotencyKey)
+        // The windowed path always registers a tracked pull.
+        XCTAssertNotNil(body.idempotencyKey)
+        if let key = body.idempotencyKey {
+          keys.append(key)
+        }
         return registrations == 1 ? originalID : replacementID
       },
       upload: { upload in
@@ -1638,19 +1654,16 @@ final class HistoricalBackfillTests: XCTestCase {
     )
   }
 
-  func testLegacyIdempotencyKeyIsDerivedFromTypeAndRange() throws {
-    let start = Date(timeIntervalSinceReferenceDate: 800_000_000.25)
-    let end = Date(timeIntervalSinceReferenceDate: 810_000_000.5)
-    let key = HistoricalPull.legacyIdempotencyKey(.body, query: start ..< end)
+  func testStateFromOlderSDKStaysOnTheUntrackedLegacyPath() throws {
+    // SDK 1.9.1 persisted LocalSyncState without `sampleQueryHistory`.
+    let encoded = try JSONEncoder().encode(state(modern: true))
+    var legacy = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+    legacy.removeValue(forKey: "sampleQueryHistory")
+    let data = try JSONSerialization.data(withJSONObject: legacy)
 
-    XCTAssertEqual(key, HistoricalPull.legacyIdempotencyKey(.body, query: start ..< end))
-    XCTAssertNotEqual(key, HistoricalPull.legacyIdempotencyKey(.workouts, query: start ..< end))
-    XCTAssertNotEqual(key, HistoricalPull.legacyIdempotencyKey(.body, query: start ..< end.addingTimeInterval(0.001)))
-
-    // RFC 4122 version 5, variant 1.
-    let bytes = key.uuid
-    XCTAssertEqual(bytes.6 >> 4, 5)
-    XCTAssertEqual(bytes.8 >> 6, 0b10)
+    let decoded = try JSONDecoder().decode(LocalSyncState.self, from: data)
+    XCTAssertFalse(decoded.sampleQueryHistory)
+    XCTAssertNil(HistoricalBackfill.make(state: decoded, resource: .workout, permissions: []))
   }
 
   func testRegistrationBodyEncodesIdempotencyKey() throws {
@@ -1666,6 +1679,15 @@ final class HistoricalBackfillTests: XCTestCase {
     let json = try XCTUnwrap(JSONSerialization.jsonObject(with: encoder.encode(body)) as? [String: Any])
     XCTAssertEqual(json["idempotency_key"] as? String, key.uuidString)
     XCTAssertNil(json["supports_historical_progress"])
+
+    let untracked = UserSDKHistoricalStageBeginBody(
+      rangeStart: Date(timeIntervalSince1970: 0),
+      rangeEnd: Date(timeIntervalSince1970: 86_400),
+      backfillType: .workouts,
+      idempotencyKey: nil
+    )
+    let untrackedJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: encoder.encode(untracked)) as? [String: Any])
+    XCTAssertFalse(untrackedJSON.keys.contains("idempotency_key"))
   }
 
   func testFailingResourceDoesNotBlockOtherHistoryAndRetriesNextSync() async throws {
@@ -2022,9 +2044,9 @@ final class HistoricalBackfillTests: XCTestCase {
     }
     var backend = VitalClientProtocol.debug
     backend.sdkStartHistoricalStage = { body in
-      let query = body.rangeStart ..< body.rangeEnd
-      XCTAssertEqual(body.idempotencyKey, HistoricalPull.legacyIdempotencyKey(body.backfillType, query: query))
-      return UUID()
+      // Legacy history stays untracked, so its workout streams are not held to a pull's range.
+      XCTAssertNil(body.idempotencyKey)
+      return nil
     }
     backend.post = { _, _, _, _, final, prioritizedWindow, pullID in
       XCTAssertTrue(final)

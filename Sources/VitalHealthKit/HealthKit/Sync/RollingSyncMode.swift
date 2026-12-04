@@ -73,11 +73,12 @@ struct RollingSyncMode: SyncMode {
     }
 
     let instruction = SyncInstruction(stage: .historical, query: query)
-    let backfillType = resource.wrapped.backfillType
+    // No key: the legacy stage stays untracked by the backend, exactly as before historical progress.
+    // Its uploads carry no pull ID, and workout streams upload with a range of their own.
     _ = try await client.beginHistoricalStage(
-      backfillType,
+      resource.wrapped.backfillType,
       query: query,
-      idempotencyKey: HistoricalPull.legacyIdempotencyKey(backfillType, query: query)
+      idempotencyKey: nil
     )
 
     return (instruction, state)
