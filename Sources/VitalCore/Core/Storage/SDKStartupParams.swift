@@ -29,3 +29,20 @@ enum SDKStartupParamsGistKey: GistKey {
   typealias T = SDKStartupParams
   static var identifier: String { "vital_startup_params" }
 }
+
+internal struct SignOutEpochStorage {
+  init() {}
+
+  var get: () -> UUID? = {
+    VitalGistStorage.shared.get(SignOutEpochGistKey.self)
+  }
+
+  var set: (_ newValue: UUID) throws -> Void = { newValue in
+    try VitalGistStorage.shared.set(newValue, for: SignOutEpochGistKey.self)
+  }
+}
+
+enum SignOutEpochGistKey: GistKey {
+  typealias T = UUID
+  static var identifier: String { "vital_signout_epoch" }
+}

@@ -110,15 +110,15 @@ class KeychainSwift {
     lock.lock()
     defer { lock.unlock() }
     
-    deleteNoLock(key) // Delete any existing key before saving it
-    
     let accessible = access?.value ?? KeychainSwiftAccessOptions.defaultOption.value
     
     let prefixedKey = keyWithPrefix(key)
     
     var query: [String : Any] = [
       KeychainSwiftConstants.klass       : kSecClassGenericPassword,
-      KeychainSwiftConstants.attrAccount : prefixedKey,
+      KeychainSwiftConstants.attrAccount : prefixedKey
+    ]
+    let attributes: [String: Any] = [
       KeychainSwiftConstants.valueData   : value,
       KeychainSwiftConstants.accessible  : accessible
     ]
@@ -127,7 +127,13 @@ class KeychainSwift {
     query = addSynchronizableIfRequired(query, addingItems: true)
     lastQueryParameters = query
     
-    lastResultCode = SecItemAdd(query as CFDictionary, nil)
+    // Preserve the previous credentials if a replacement fails while Keychain is inaccessible.
+    lastResultCode = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
+    if lastResultCode == errSecItemNotFound {
+      query.merge(attributes) { _, new in new }
+      lastQueryParameters = query
+      lastResultCode = SecItemAdd(query as CFDictionary, nil)
+    }
     
     return lastResultCode == noErr
   }
