@@ -81,6 +81,31 @@ final class ProtectedDataGateTests: XCTestCase {
   }
 }
 
+extension ProtectedDataGateTests {
+  func testDisconnectBeforeFirstUnlockFailsBeforeDeregistering() async {
+    let deregistrations = EmissionCount()
+    var vitalClient = VitalClientProtocol.debug
+    vitalClient.deregisterProvider = { _ in deregistrations.increment() }
+
+    let client = VitalHealthKitClient(
+      configuration: .init(value: .init(connectionPolicy: .explicit)),
+      store: .debug,
+      storage: .init(storage: .debug),
+      vitalClient: vitalClient
+    )
+    client.isProtectedDataAvailable = { false }
+
+    do {
+      try await client.disconnect()
+      XCTFail("Expected inaccessible keychain error")
+    } catch {
+      XCTAssertEqual(error as? VitalJWTAuthError, .keychainInaccessible)
+    }
+
+    XCTAssertEqual(deregistrations.value, 0)
+  }
+}
+
 private final class EmissionCount: @unchecked Sendable {
   private let lock = NSLock()
   private var count = 0

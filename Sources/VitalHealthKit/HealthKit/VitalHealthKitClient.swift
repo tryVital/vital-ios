@@ -1419,6 +1419,12 @@ extension VitalHealthKitClient {
       throw VitalHealthKitClientError.disabledFeature("connect() only works with ConnectionPolicy.explicit.")
     }
 
+    // Before first unlock, the outcome cannot be confirmed or applied to the sync state.
+    // Fail before changing the connection on the backend.
+    guard isProtectedDataAvailable() else {
+      throw VitalJWTAuthError.keychainInaccessible
+    }
+
     try await connectDisconnectParkingLot.semaphore.acquire()
     defer { connectDisconnectParkingLot.semaphore.release() }
 
@@ -1451,6 +1457,12 @@ extension VitalHealthKitClient {
 
     guard configuration.connectionPolicy == .explicit else {
       throw VitalHealthKitClientError.disabledFeature("disconnect() only works with ConnectionPolicy.explicit.")
+    }
+
+    // Before first unlock, the outcome cannot be confirmed or applied to the sync state.
+    // Fail before changing the connection on the backend.
+    guard isProtectedDataAvailable() else {
+      throw VitalJWTAuthError.keychainInaccessible
     }
 
     try await connectDisconnectParkingLot.semaphore.acquire()

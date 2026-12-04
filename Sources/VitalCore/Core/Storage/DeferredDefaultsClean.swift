@@ -33,9 +33,13 @@ internal final class DeferredDefaultsClean: @unchecked Sendable {
 
   func clean() {
     lock.withLock {
+      // Checked before clearing: if the device unlocks during the clear, the clear may still not
+      // have persisted.
+      let wasAvailable = isProtectedDataAvailable()
+
       userDefaults.removePersistentDomain(forName: suiteName)
 
-      guard !isProtectedDataAvailable() else {
+      guard !wasAvailable else {
         return
       }
 

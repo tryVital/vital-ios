@@ -72,6 +72,8 @@ device is locked, so a sync cannot run before first unlock regardless of where i
 - `getLocalSyncState` must never create a new `LocalSyncState` from an empty read. A new state
   starts the backfill over from now, and turns on windowed history.
 
+- `connect()` and `disconnect()` fail with `keychainInaccessible` before first unlock, before
+  changing the connection on the backend, since the outcome cannot be applied to sync state.
 - Some paths outside sync still touch UserDefaults before first unlock: the
   `pauseSynchronization` setter and getter, `connectionStatus` (read by the unnotified-resource
   rescue and the public publisher), and the Core connected-source flag. None of them create
