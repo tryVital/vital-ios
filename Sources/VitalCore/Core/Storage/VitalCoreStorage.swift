@@ -57,13 +57,29 @@ public struct VitalBackStorage {
     } readDouble: { key in
       userDefaults.double(forKey: key)
     } storeDate: { date, key in
-      userDefaults.set(date.timeIntervalSince1970, forKey: key)
+      // Use Date's native reference interval for a bit-exact round trip. Adding the 1970
+      // offset can lose the last bit, and historical cursors compare dates exactly with HealthKit.
+      let bits = date.timeIntervalSinceReferenceDate.bitPattern.littleEndian
+      let data = withUnsafeBytes(of: bits) { Data($0) }
+      userDefaults.set(data, forKey: key)
     } readDate: { key in
-      let value: Double? = userDefaults.double(forKey: key)
-      if value == 0 {
+      if let data = userDefaults.data(forKey: key) {
+        guard data.count == MemoryLayout<UInt64>.size else {
+          return nil
+        }
+
+        let bits = data.withUnsafeBytes { $0.loadUnaligned(as: UInt64.self) }
+        let interval = Double(bitPattern: UInt64(littleEndian: bits))
+        return Date(timeIntervalSinceReferenceDate: interval)
+      }
+
+      // Keep reading legacy 1970-epoch doubles until the next write replaces them.
+      let value = userDefaults.double(forKey: key)
+      guard value != 0 else {
         return nil
       }
-      return value.map(Date.init(timeIntervalSince1970:))
+
+      return Date(timeIntervalSince1970: value)
     } remove: { key in
       userDefaults.removeObject(forKey: key)
     } clean: {
@@ -78,7 +94,7 @@ public struct VitalBackStorage {
     var storage: [String: Bool] = [:]
     var dataStorage: [String: Data] = [:]
     var doubleStorage: [String: Double] = [:]
-    var dateStorage: [String: Double] = [:]
+    var dateStorage: [String: Date] = [:]
 
     let generateKey: (String, Provider.Slug) -> String = { userId, provider in
       return "\(userId)-\(provider.rawValue)"
@@ -103,17 +119,24 @@ public struct VitalBackStorage {
     } readDouble: { key in
       doubleStorage[key]
     } storeDate: { date, key in
-      dateStorage[key] = date.timeIntervalSince1970
+      dateStorage[key] = date
     } readDate: { key in
-      let value = dateStorage[key]
-      return value.map(Date.init(timeIntervalSince1970:))
+      dateStorage[key]
     } remove: { key in
+      storage.removeValue(forKey: key)
       dataStorage.removeValue(forKey: key)
+      doubleStorage.removeValue(forKey: key)
+      dateStorage.removeValue(forKey: key)
     } clean: {
       storage = [:]
       dataStorage = [:]
+      doubleStorage = [:]
+      dateStorage = [:]
     } dump: {
-      return [:]
+      var values: [String: Any?] = dataStorage.mapValues { $0 }
+      for (key, value) in doubleStorage { values[key] = value }
+      for (key, value) in dateStorage { values[key] = value }
+      return values
     }
   }
 }

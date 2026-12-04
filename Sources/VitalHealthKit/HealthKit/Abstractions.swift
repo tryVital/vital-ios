@@ -11,12 +11,15 @@ struct RemappedVitalResource: Hashable, CustomStringConvertible {
 }
 
 struct ReadOptions {
+  var sleepContextBounds: Range<Date>?
+  var timeZone: TimeZone?
   var perDeviceActivityTS: Bool
   var sleepDataAllowlist: AppAllowlist
   var queryChunkSizes: UserSDKHealthKitQueryChunkSizes
   var workoutStream: Bool
   var workoutHeartRate: Bool
   var workoutStreamConcurrency: Int
+  var workoutStreamLane: SyncLane
 
   internal init(
     perDeviceActivityTS: Bool = false,
@@ -24,14 +27,20 @@ struct ReadOptions {
     queryChunkSizes: UserSDKHealthKitQueryChunkSizes = UserSDKHealthKitParams.default.queryChunkSizesForeground,
     workoutStream: Bool = UserSDKHealthKitParams.default.workoutStream,
     workoutHeartRate: Bool = UserSDKHealthKitParams.default.workoutHeartRate,
-    workoutStreamConcurrency: Int = UserSDKHealthKitParams.default.workoutStreamConcurrency
+    workoutStreamConcurrency: Int = UserSDKHealthKitParams.default.workoutStreamConcurrency,
+    sleepContextBounds: Range<Date>? = nil,
+    timeZone: TimeZone? = nil,
+    workoutStreamLane: SyncLane = .rolling
   ) {
+    self.sleepContextBounds = sleepContextBounds
+    self.timeZone = timeZone
     self.perDeviceActivityTS = perDeviceActivityTS
     self.sleepDataAllowlist = sleepDataAllowlist
     self.queryChunkSizes = queryChunkSizes
     self.workoutStream = workoutStream
     self.workoutHeartRate = workoutHeartRate
     self.workoutStreamConcurrency = workoutStreamConcurrency
+    self.workoutStreamLane = workoutStreamLane
   }
 }
 
@@ -488,16 +497,25 @@ extension VitalHealthKitStore {
 }
 
 struct VitalClientProtocol {
-  var post: (ProcessedResourceData, TaggedPayload.Stage, Provider.Slug, TimeZone, Bool) async throws -> Void
+  var post: (
+    _ data: ProcessedResourceData,
+    _ stage: TaggedPayload.Stage,
+    _ provider: Provider.Slug,
+    _ timeZone: TimeZone,
+    _ isFinalChunk: Bool,
+    _ prioritizedWindow: SDKPrioritizedWindow?,
+    _ historicalPullID: UUID?,
+    _ skippedWindows: [SDKSkippedWindow]?
+  ) async throws -> Void
   var checkConnectedSource: (Provider.Slug, [String]?) async throws -> Void
   var sdkStateSync: (UserSDKSyncStateBody) async throws -> UserSDKSyncStateResponse
-  var sdkStartHistoricalStage: (UserSDKHistoricalStageBeginBody) async throws -> Void
+  var sdkStartHistoricalStage: (UserSDKHistoricalStageBeginBody) async throws -> UUID?
   var deregisterProvider: (Provider.Slug) async throws -> Void
 }
 
 extension VitalClientProtocol {
   static var live: VitalClientProtocol {
-    .init { data, stage, provider, timeZone, isFinalChunk in
+    .init { data, stage, provider, timeZone, isFinalChunk, prioritizedWindow, historicalPullID, skippedWindows in
       switch data {
         case let .summary(summaryData):
           try await VitalClient.shared.summary.post(
@@ -505,7 +523,10 @@ extension VitalClientProtocol {
             stage: stage,
             provider: provider,
             timeZone: timeZone,
-            isFinalChunk: isFinalChunk
+            isFinalChunk: isFinalChunk,
+            prioritizedWindow: prioritizedWindow,
+            historicalPullID: historicalPullID,
+            skippedWindows: skippedWindows
           )
         case let .timeSeries(timeSeriesData):
           try await VitalClient.shared.timeSeries.post(
@@ -513,7 +534,10 @@ extension VitalClientProtocol {
             stage: stage,
             provider: provider,
             timeZone: timeZone,
-            isFinalChunk: isFinalChunk
+            isFinalChunk: isFinalChunk,
+            prioritizedWindow: prioritizedWindow,
+            historicalPullID: historicalPullID,
+            skippedWindows: skippedWindows
           )
       }
     } checkConnectedSource: { provider, grantedPermissions in
@@ -528,14 +552,14 @@ extension VitalClientProtocol {
   }
   
   static var debug: VitalClientProtocol {
-    .init { _,_,_,_,_ in
+    .init { _, _, _, _, _, _, _, _ in
       return ()
     } checkConnectedSource: { _, _ in
       return
     } sdkStateSync: { _ in
       fatalError()
     } sdkStartHistoricalStage: { _ in
-      fatalError()
+      return UUID()
     } deregisterProvider: { _ in
       fatalError()
     }

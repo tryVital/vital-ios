@@ -1,11 +1,17 @@
 import HealthKit
-import VitalCore
+@_spi(VitalSDKInternals) import VitalCore
 
 protocol AnchorStorage {
   func read(key: String) -> StoredAnchor?
+  var historicalSnapshot: HistoricalBackfill? { get }
+}
+
+extension AnchorStorage {
+  var historicalSnapshot: HistoricalBackfill? { nil }
 }
 
 struct AnchorStorageOverlay: AnchorStorage {
+  var historicalSnapshot: HistoricalBackfill? { wrapped.historicalSnapshot }
   let wrapped: AnchorStorage
   let uncommittedAnchors: [StoredAnchor]
 
@@ -32,9 +38,67 @@ class VitalHealthKitStorage: AnchorStorage {
   private let pauseSync = "pause_sync"
 
   private let storage: VitalBackStorage
+  private let namespace: String
 
-  init(storage: VitalBackStorage) {
+  init(storage: VitalBackStorage, namespace: String = "") {
     self.storage = storage
+    self.namespace = namespace
+  }
+
+  var historicalSnapshot: HistoricalBackfill?
+
+  func historicalStorage(for resource: RemappedVitalResource, backfill: HistoricalBackfill) -> VitalHealthKitStorage {
+    let scoped = VitalHealthKitStorage(storage: storage, namespace: "history/\(resource.wrapped.backfillType.rawValue)/\(backfill.generation)/\(backfill.windowEnd.timeIntervalSinceReferenceDate)/")
+    scoped.historicalSnapshot = backfill
+    return scoped
+  }
+
+  func historicalBackfill(for resource: RemappedVitalResource) throws -> HistoricalBackfill? {
+    let backfillType = resource.wrapped.backfillType.rawValue
+    guard let data = storage.read("history-state/\(backfillType)") else {
+      return nil
+    }
+
+    do {
+      return try JSONDecoder().decode(HistoricalBackfill.self, from: data)
+    } catch {
+      VitalLogger.healthKit.error(
+        "Failed to decode backfill for \(backfillType): \(error)",
+        source: "HistoricalBackfill"
+      )
+      clearHistoricalBackfill(for: resource)
+      return nil
+    }
+  }
+
+  func setHistoricalBackfill(_ backfill: HistoricalBackfill, for resource: RemappedVitalResource) throws {
+    storage.store(try JSONEncoder().encode(backfill), "history-state/\(resource.wrapped.backfillType.rawValue)")
+  }
+
+  func clearHistoricalBackfill(for resource: RemappedVitalResource) {
+    storage.remove("history-state/\(resource.wrapped.backfillType.rawValue)")
+    clearHistoricalCursors(for: resource)
+  }
+
+  func historicalPull(for backfillType: BackfillType) -> HistoricalPull? {
+    guard let data = storage.read("history-pull/\(backfillType.rawValue)") else {
+      return nil
+    }
+
+    return try? JSONDecoder().decode(HistoricalPull.self, from: data)
+  }
+
+  func setHistoricalPull(_ pull: HistoricalPull, for backfillType: BackfillType) throws {
+    storage.store(try JSONEncoder().encode(pull), "history-pull/\(backfillType.rawValue)")
+  }
+
+  func clearHistoricalPull(for backfillType: BackfillType) {
+    storage.remove("history-pull/\(backfillType.rawValue)")
+  }
+
+  func clearHistoricalCursors(for resource: RemappedVitalResource) {
+    let prefix = "history/\(resource.wrapped.backfillType.rawValue)/"
+    for key in storage.dump().keys where key.hasPrefix(prefix) { storage.remove(key) }
   }
 
   func markHistoricalStageDone(for resource: RemappedVitalResource) {
@@ -73,9 +137,9 @@ class VitalHealthKitStorage: AnchorStorage {
   }
   
   func store(entity: StoredAnchor) {
-    let anchorPrefix = anchorPrefix + entity.key
-    let datePrefix = datePrefix + entity.key
-    let anchorsPrefix = anchorsPrefix + entity.key
+    let anchorPrefix = namespace + anchorPrefix + entity.key
+    let datePrefix = namespace + datePrefix + entity.key
+    let anchorsPrefix = namespace + anchorsPrefix + entity.key
 
     if let anchor = entity.anchor,
        let data = try? NSKeyedArchiver.archivedData(withRootObject: anchor, requiringSecureCoding: true)
@@ -98,9 +162,9 @@ class VitalHealthKitStorage: AnchorStorage {
   }
   
   func read(key: String) -> StoredAnchor? {
-    let anchorPrefix = anchorPrefix + key
-    let datePrefix = datePrefix + key
-    let anchorsPrefix = anchorsPrefix + key
+    let anchorPrefix = namespace + anchorPrefix + key
+    let datePrefix = namespace + datePrefix + key
+    let anchorsPrefix = namespace + anchorsPrefix + key
 
     var storeAnchor: StoredAnchor = .init(key: key, anchor: nil, date: nil, vitalAnchors: nil)
     

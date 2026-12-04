@@ -10,8 +10,8 @@ actor WorkoutStreamWorklistStore {
     self.storage = storage
   }
 
-  func enqueue(_ workouts: [WorkoutPatch.Workout]) {
-    let items = workouts.compactMap(WorkoutStreamWorkItem.init)
+  func enqueue(_ workouts: [WorkoutPatch.Workout], lane: SyncLane) {
+    let items = workouts.compactMap { WorkoutStreamWorkItem($0, lane: lane) }
     guard items.isEmpty == false else {
       return
     }
@@ -19,7 +19,7 @@ actor WorkoutStreamWorklistStore {
     var state = loadState()
 
     for item in items {
-      if let index = state.items.firstIndex(where: { $0.id == item.id }) {
+      if let index = state.items.firstIndex(where: { $0.id == item.id && $0.lane == lane }) {
         state.items[index] = item
       } else {
         state.items.append(item)
@@ -31,6 +31,10 @@ actor WorkoutStreamWorklistStore {
 
   func snapshot() -> [WorkoutStreamWorkItem] {
     loadState().items
+  }
+
+  func snapshot(lane: SyncLane) -> [WorkoutStreamWorkItem] {
+    loadState().items.filter { $0.lane == lane }
   }
 
   func writeDiagnosticSnapshot(to url: URL) throws {
@@ -45,19 +49,19 @@ actor WorkoutStreamWorklistStore {
     try encoder.encode(loadState()).write(to: url, options: .atomic)
   }
 
-  func remove(_ ids: some Sequence<UUID>) {
+  func remove(_ ids: some Sequence<UUID>, lane: SyncLane) {
     let idSet = Set(ids)
     guard idSet.isEmpty == false else {
       return
     }
 
     var state = loadState()
-    state.items.removeAll { idSet.contains($0.id) }
+    state.items.removeAll { $0.lane == lane && idSet.contains($0.id) }
     saveState(state)
   }
 
-  func complete(_ ids: [UUID]) {
-    remove(ids)
+  func complete(_ ids: [UUID], lane: SyncLane) {
+    remove(ids, lane: lane)
   }
 
   private func loadState() -> WorkoutStreamWorklistState {
@@ -71,6 +75,7 @@ actor WorkoutStreamWorklistStore {
 
 struct WorkoutStreamWorkItem: Codable, Equatable, Sendable {
   let id: UUID
+  let lane: SyncLane
   let startDate: Date
   let endDate: Date
   let sourceBundle: String
@@ -80,6 +85,7 @@ struct WorkoutStreamWorkItem: Codable, Equatable, Sendable {
 
   init(
     id: UUID,
+    lane: SyncLane,
     startDate: Date,
     endDate: Date,
     sourceBundle: String,
@@ -88,6 +94,7 @@ struct WorkoutStreamWorkItem: Codable, Equatable, Sendable {
     metadata: [String: String]
   ) {
     self.id = id
+    self.lane = lane
     self.startDate = startDate
     self.endDate = endDate
     self.sourceBundle = sourceBundle
@@ -96,13 +103,14 @@ struct WorkoutStreamWorkItem: Codable, Equatable, Sendable {
     self.metadata = metadata
   }
 
-  init?(_ workout: WorkoutPatch.Workout) {
+  init?(_ workout: WorkoutPatch.Workout, lane: SyncLane) {
     guard let id = workout.id else {
       return nil
     }
 
     self.init(
       id: id,
+      lane: lane,
       startDate: workout.startDate,
       endDate: workout.endDate,
       sourceBundle: workout.sourceBundle,
@@ -110,6 +118,19 @@ struct WorkoutStreamWorkItem: Codable, Equatable, Sendable {
       sport: workout.sport,
       metadata: workout.metadata
     )
+  }
+
+  init(from decoder: Decoder) throws {
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    id = try container.decode(UUID.self, forKey: .id)
+    // The original worklist had a single queue, which rolling sync continues to drain.
+    lane = try container.decodeIfPresent(SyncLane.self, forKey: .lane) ?? .rolling
+    startDate = try container.decode(Date.self, forKey: .startDate)
+    endDate = try container.decode(Date.self, forKey: .endDate)
+    sourceBundle = try container.decode(String.self, forKey: .sourceBundle)
+    productType = try container.decodeIfPresent(String.self, forKey: .productType)
+    sport = try container.decode(String.self, forKey: .sport)
+    metadata = try container.decode([String: String].self, forKey: .metadata)
   }
 }
 

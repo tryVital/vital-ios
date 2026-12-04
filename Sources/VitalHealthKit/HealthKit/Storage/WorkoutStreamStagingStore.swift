@@ -94,19 +94,21 @@ actor WorkoutStreamStagingStore {
 
   func prepareWorklistSession(
     queue: [WorkoutStreamWorkItem],
+    lane: SyncLane,
     componentPlanFingerprint: String
   ) throws -> WorkoutStreamStagingSession {
     let queueIDs = queue.map(\.id)
 
     if let existing = try findReusableWorklistSession(
       queueIDs: queueIDs,
+      lane: lane,
       componentPlanFingerprint: componentPlanFingerprint
     ) {
       try pruneUnreferencedPages(id: existing.id)
       return existing
     }
 
-    try deleteWorklistSessions()
+    try deleteWorklistSessions(lane: lane)
 
     let id = "worklist-" + UUID().uuidString.lowercased()
     let sessionURL = rootDirectoryURL.appendingPathComponent(id, isDirectory: true)
@@ -126,6 +128,7 @@ actor WorkoutStreamStagingStore {
       pages: [],
       uploadState: .extracting,
       workItemIDs: [],
+      worklistLane: lane,
       componentPlanFingerprint: componentPlanFingerprint,
       byteCount: 0
     )
@@ -399,6 +402,7 @@ actor WorkoutStreamStagingStore {
 
   private func findReusableWorklistSession(
     queueIDs: [UUID],
+    lane: SyncLane,
     componentPlanFingerprint: String
   ) throws -> WorkoutStreamStagingSession? {
     guard let sessions = try? fileManager.contentsOfDirectory(
@@ -410,8 +414,10 @@ actor WorkoutStreamStagingStore {
     }
 
     let reusable = sessions.compactMap { sessionURL -> WorkoutStreamStagingManifest? in
-      guard let manifest = try? loadManifest(sessionURL.lastPathComponent),
-            manifest.workItemIDs != nil
+      guard
+        let manifest = try? loadManifest(sessionURL.lastPathComponent),
+        manifest.workItemIDs != nil,
+        (manifest.worklistLane ?? .rolling) == lane
       else {
         return nil
       }
@@ -434,7 +440,7 @@ actor WorkoutStreamStagingStore {
       .map { WorkoutStreamStagingSession(id: $0.sessionID) }
   }
 
-  private func deleteWorklistSessions() throws {
+  private func deleteWorklistSessions(lane: SyncLane) throws {
     guard let sessions = try? fileManager.contentsOfDirectory(
       at: rootDirectoryURL,
       includingPropertiesForKeys: nil,
@@ -444,8 +450,10 @@ actor WorkoutStreamStagingStore {
     }
 
     for sessionURL in sessions {
-      guard let manifest = try? loadManifest(sessionURL.lastPathComponent),
-            manifest.workItemIDs != nil
+      guard
+        let manifest = try? loadManifest(sessionURL.lastPathComponent),
+        manifest.workItemIDs != nil,
+        (manifest.worklistLane ?? .rolling) == lane
       else {
         continue
       }
@@ -563,6 +571,8 @@ private struct WorkoutStreamStagingManifest: Codable {
   var pages: [WorkoutStreamPageRef]
   var uploadState: WorkoutStreamUploadState
   var workItemIDs: [UUID]?
+  // Worklist manifests without a lane belong to rolling sync.
+  var worklistLane: SyncLane? = nil
   var componentPlanFingerprint: String?
   var byteCount: Int?
 }
