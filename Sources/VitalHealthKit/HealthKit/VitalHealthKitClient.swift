@@ -230,20 +230,39 @@ public enum PermissionOutcome: Equatable, Sendable {
   @objc(automaticConfigurationWithCompletion:)
   public static func automaticConfiguration(completion: (() -> Void)? = nil) {
     do {
-      let secureStorage = self.shared.secureStorage
-      guard let payload: Configuration = try secureStorage.get(key: health_secureStorageKey) else {
-        completion?()
-        return
+      try applyStoredConfiguration(completion: completion)
+
+    } catch VitalKeychainError.interactionNotAllowed {
+      completion?()
+
+      // Launched in the background before first unlock: the stored configuration is unreadable.
+      // Retry once protected data becomes available, so that this process does not run without
+      // observers and background delivery until the next launch.
+      VitalLogger.healthKit.info("keychain inaccessible; will retry after unlock", source: "AutoConfig")
+
+      automaticConfigurationRetry.schedule {
+        try applyStoredConfiguration(completion: nil)
       }
 
-      configure(payload)
-      VitalClient.automaticConfiguration(completion: completion)
     } catch let error {
       completion?()
       /// Bailout, there's nothing else to do here.
       /// (But still try to log it if we have a logger around)
       VitalLogger.healthKit.error("Failed to perform automatic configuration: \(error)")
     }
+  }
+
+  private static let automaticConfigurationRetry = UnlockRetry()
+
+  private static func applyStoredConfiguration(completion: (() -> Void)?) throws {
+    let secureStorage = self.shared.secureStorage
+    guard let payload: Configuration = try secureStorage.get(key: health_secureStorageKey) else {
+      completion?()
+      return
+    }
+
+    configure(payload)
+    VitalClient.automaticConfiguration(completion: completion)
   }
 
   /// **Synchronously** set the configuration and kick off the side effects.
@@ -959,8 +978,12 @@ extension VitalHealthKitClient {
 
     VitalLogger.healthKit.info("cancelled outstanding tasks", source: "Reset")
 
-    // Forget failures first, so that a retry cannot re-enable delivery while it is being disabled.
-    backgroundDeliveryEnablement.reset()
+    // Forget failures before disabling, so that a retry cannot re-enable delivery afterwards.
+    // Retries run synchronously on the main thread, so resetting there also waits out a retry
+    // that is already in progress.
+    await MainActor.run {
+      backgroundDeliveryEnablement.reset()
+    }
     await store.disableBackgroundDelivery()
 
     // Keep the cancelled scope installed until foreground-visible state is cleared.

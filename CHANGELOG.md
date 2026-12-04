@@ -13,3 +13,5 @@
 - Reinstalling the app no longer restores the previous JWT session from leftover Keychain items.
 - The deprecated `signIn(withRawToken:)` now persists the sign-in across launches even if the SDK was already configured, and signs out a previous API-key session first.
 - The Health SDK now cleans up the previous user's anchors and sync progress for sign-outs that happened before it was first used.
+- `VitalHealthKitClient.automaticConfiguration()` now retries when protected data becomes available, if the app was launched in the background before the first device unlock. Previously, the Health SDK stayed unconfigured, without observers or background delivery, until the next launch.
+- The Health SDK now retries enabling HealthKit background delivery for sample types that failed to enable, when the app enters the foreground or protected data becomes available.
