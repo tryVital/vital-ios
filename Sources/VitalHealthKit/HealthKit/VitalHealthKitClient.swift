@@ -84,11 +84,12 @@ public enum PermissionOutcome: Equatable, Sendable {
   let workoutStreamWorklist: WorkoutStreamWorklistStore
 
   let store: VitalHealthKitStore
-  private let secureStorage: VitalSecureStorage
+  let configurationStore: HealthConfigurationStore
   let vitalClient: VitalClientProtocol
 
   let _status: PassthroughSubject<Status, Never>
   private var backgroundDeliveryTask: BackgroundDeliveryTask? = nil
+  let backgroundDeliveryEnablement = BackgroundDeliveryEnablement()
 
   private var cancellables: Set<AnyCancellable> = []
 
@@ -119,14 +120,14 @@ public enum PermissionOutcome: Equatable, Sendable {
     configuration: ProtectedBox<Configuration> = .init(),
     store: VitalHealthKitStore = .live,
     storage: VitalHealthKitStorage = .init(storage: .live),
-    secureStorage: VitalSecureStorage = .init(keychain: .live),
+    configurationStore: HealthConfigurationStore = .init(),
     vitalClient: VitalClientProtocol = .live,
     workoutStreamWorklist: WorkoutStreamWorklistStore = .shared
   ) {
     self.store = store
     self.storage = storage
     self.workoutStreamWorklist = workoutStreamWorklist
-    self.secureStorage = secureStorage
+    self.configurationStore = configurationStore
     self.vitalClient = vitalClient
     self.configuration = configuration
 
@@ -139,7 +140,7 @@ public enum PermissionOutcome: Equatable, Sendable {
   }
 
   private static func bind(_ client: VitalHealthKitClient, core: VitalClient) {
-    let signOutCatchUp = SignOutCatchUp(storage: client.storage)
+    let signOutCatchUp = SignOutCatchUp(storage: client.storage, configurationStore: client.configurationStore)
 
     // Clean up for any sign-out that happened before this point, before sync can start.
     signOutCatchUp.catchUp(coreEpoch: VitalClient.signOutEpoch)
@@ -149,6 +150,7 @@ public enum PermissionOutcome: Equatable, Sendable {
       // If we are supporting this behaviour, it must be an opt-in.
 
       await client.resetAutoSync()
+      client.clearStoredConfiguration()
 
       // The Core SDK records the new epoch before running sign-out tasks.
       signOutCatchUp.markCleanedUp(coreEpoch: VitalClient.signOutEpoch)
@@ -158,6 +160,8 @@ public enum PermissionOutcome: Equatable, Sendable {
     }
 
     client.registerProcessingTaskHandlers()
+
+    client.retryBackgroundDeliveryEnablementOnUnlock()
 
     AppStateTracker.shared.register { state in
       Task { @MainActor in
@@ -169,6 +173,7 @@ public enum PermissionOutcome: Equatable, Sendable {
         break
 
       case .foreground:
+        client.retryFailedBackgroundDeliveryEnablement()
         client.scheduleDeprioritizedResourceRetries()
 
         // Sync profile since most of the content is not observable.
@@ -226,8 +231,9 @@ public enum PermissionOutcome: Equatable, Sendable {
   @objc(automaticConfigurationWithCompletion:)
   public static func automaticConfiguration(completion: (() -> Void)? = nil) {
     do {
-      let secureStorage = self.shared.secureStorage
-      guard let payload: Configuration = try secureStorage.get(key: health_secureStorageKey) else {
+      // The configuration is readable before first unlock, so the observer queries are set up
+      // during app launch, as HealthKit requires.
+      guard let payload = try self.shared.configurationStore.get() else {
         completion?()
         return
       }
@@ -250,10 +256,10 @@ public enum PermissionOutcome: Equatable, Sendable {
     configuration: Configuration
   ) {
     do {
-      try secureStorage.set(value: configuration, key: health_secureStorageKey)
+      try configurationStore.set(configuration)
     }
     catch {
-      VitalLogger.healthKit.info("We weren't able to securely store Configuration: \(error)")
+      VitalLogger.healthKit.info("We weren't able to store Configuration: \(error)")
     }
 
     self.configuration.set(value: configuration)
@@ -408,7 +414,7 @@ extension VitalHealthKitClient {
     }
 
     /// Enable background deliveries
-    enableBackgroundDelivery(for: bundles.lazy.flatMap { $0 })
+    enableBackgroundDeliveryAfresh(for: bundles.lazy.flatMap { $0 })
 
     /// Submit BGProcessingTasks
     await submitProcessingTasksIfNeeded()
@@ -535,11 +541,17 @@ extension VitalHealthKitClient {
     }
   }
 
-  private func enableBackgroundDelivery(for sampleTypes: some Sequence<HKSampleType>) {
-    for sampleType in sampleTypes {
-      store.enableBackgroundDelivery(sampleType, .immediate) { success, failure in
+  func enableBackgroundDelivery(for sampleTypes: some Sequence<HKSampleType>) {
+    let enablement = backgroundDeliveryEnablement
 
-        guard failure == nil && success else {
+    for sampleType in sampleTypes {
+      let attemptID = enablement.beginAttempt(for: sampleType)
+
+      store.enableBackgroundDelivery(sampleType, .immediate) { success, failure in
+        let succeeded = failure == nil && success
+        enablement.recordResult(succeeded: succeeded, for: sampleType, attemptID: attemptID)
+
+        guard succeeded else {
           VitalLogger.healthKit.error("failed: \(sampleType.shortenedIdentifier); error = \(String(describing: failure))", source: "EnableBgDelivery")
           return
         }
@@ -547,6 +559,40 @@ extension VitalHealthKitClient {
         VitalLogger.healthKit.info("enabled: \(sampleType.shortenedIdentifier)", source: "EnableBgDelivery")
       }
     }
+  }
+
+  /// Enablement commonly fails when the app is launched in the background before first unlock.
+  func retryBackgroundDeliveryEnablementOnUnlock(notificationCenter: NotificationCenter = .default) {
+    notificationCenter.publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)
+      .sink { [weak self] _ in
+        self?.retryFailedBackgroundDeliveryEnablement()
+      }
+      .store(in: &cancellables)
+  }
+
+  /// Enables background delivery for a new set of observed sample types.
+  /// Failures from the previous set no longer apply, and are forgotten.
+  func enableBackgroundDeliveryAfresh(for sampleTypes: some Sequence<HKSampleType>) {
+    backgroundDeliveryEnablement.reset()
+    enableBackgroundDelivery(for: sampleTypes)
+  }
+
+  /// Retries background delivery enablement that failed earlier, without touching the observer
+  /// queries, which are still running.
+  func retryFailedBackgroundDeliveryEnablement() {
+    // Background delivery may have been turned off since, e.g., by sign-out.
+    guard backgroundDeliveryEnabled.value == true else {
+      return
+    }
+
+    let failedSampleTypes = backgroundDeliveryEnablement.failures
+
+    guard !failedSampleTypes.isEmpty else {
+      return
+    }
+
+    VitalLogger.healthKit.info("retrying \(failedSampleTypes.count) sample types", source: "EnableBgDelivery")
+    enableBackgroundDelivery(for: failedSampleTypes)
   }
 
   // We can only register handlers once, and this must happen before the app finishes launching.
@@ -908,6 +954,15 @@ extension VitalHealthKitClient {
     }
   }
 
+  /// Sign-out clears the configuration, so that the Health SDK is not configured on the next launch.
+  func clearStoredConfiguration() {
+    do {
+      try configurationStore.set(nil)
+    } catch let error {
+      VitalLogger.healthKit.error("failed to clear configuration: \(error)", source: "Reset")
+    }
+  }
+
   func resetAutoSync() async {
     VitalLogger.healthKit.info("begin", source: "Reset")
 
@@ -915,6 +970,12 @@ extension VitalHealthKitClient {
 
     VitalLogger.healthKit.info("cancelled outstanding tasks", source: "Reset")
 
+    // Forget failures before disabling, so that a retry cannot re-enable delivery afterwards.
+    // Retries run synchronously on the main thread, so resetting there also waits out a retry
+    // that is already in progress.
+    await MainActor.run {
+      backgroundDeliveryEnablement.reset()
+    }
     await store.disableBackgroundDelivery()
 
     // Keep the cancelled scope installed until foreground-visible state is cleared.

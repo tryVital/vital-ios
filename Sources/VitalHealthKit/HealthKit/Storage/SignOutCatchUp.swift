@@ -12,15 +12,18 @@ import Foundation
 /// has last cleaned up for. A mismatch means a sign-out was missed.
 struct SignOutCatchUp {
   let storage: VitalHealthKitStorage
+  let configurationStore: HealthConfigurationStore
   let syncProgress: SyncProgressStore
   let gistStorage: VitalGistStorage
 
   init(
     storage: VitalHealthKitStorage,
+    configurationStore: HealthConfigurationStore,
     syncProgress: SyncProgressStore = .shared,
     gistStorage: VitalGistStorage = .shared
   ) {
     self.storage = storage
+    self.configurationStore = configurationStore
     self.syncProgress = syncProgress
     self.gistStorage = gistStorage
   }
@@ -38,11 +41,17 @@ struct SignOutCatchUp {
 
     VitalLogger.healthKit.info("catching up with a missed sign-out", source: "Reset")
 
-    // Persisted parts of `resetAutoSync()`. In-memory state is fresh at this point. Background
-    // delivery is left alone: the Health SDK configuration has been cleared by the sign-out, and
-    // the next configuration replaces the registration.
+    // Persisted parts of `resetAutoSync()` and of the sign-out task. In-memory state is fresh at
+    // this point. Background delivery is left alone: with the configuration cleared, the Health SDK
+    // is not configured, and the next configuration replaces the registration.
     storage.clean()
     syncProgress.clear()
+
+    do {
+      try configurationStore.set(nil)
+    } catch let error {
+      VitalLogger.healthKit.error("failed to clear configuration: \(error)", source: "Reset")
+    }
 
     markCleanedUp(coreEpoch: coreEpoch)
     return true
