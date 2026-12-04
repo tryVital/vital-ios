@@ -3,7 +3,7 @@ import Foundation
 public struct TaggedPayload: Encodable {
   public let prioritizedWindow: SDKPrioritizedWindow?
   public let historicalPullID: UUID?
-  public let failedWindow: SDKFailedWindow?
+  public let skippedWindows: [SDKSkippedWindow]?
   public let stage: String
   public let startDate: Date?
   public let endDate: Date?
@@ -15,7 +15,7 @@ public struct TaggedPayload: Encodable {
   enum CodingKeys: String, CodingKey {
     case prioritizedWindow
     case historicalPullID = "historical_pull_id"
-    case failedWindow
+    case skippedWindows
     case stage
     case startDate
     case endDate
@@ -33,11 +33,11 @@ public struct TaggedPayload: Encodable {
     isFinalChunk: Bool = true,
     prioritizedWindow: SDKPrioritizedWindow? = nil,
     historicalPullID: UUID? = nil,
-    failedWindow: SDKFailedWindow? = nil
+    skippedWindows: [SDKSkippedWindow]? = nil
   ) {
     self.prioritizedWindow = prioritizedWindow
     self.historicalPullID = historicalPullID
-    self.failedWindow = failedWindow
+    self.skippedWindows = skippedWindows
     self.provider = provider
     self.data = data
     self.timeZone = timeZone.identifier
@@ -99,8 +99,8 @@ public struct SDKPrioritizedWindow: Encodable {
 }
 
 /// A historical window the SDK skipped after irrecoverable failures.
-/// The backend marks the historical pull as failed.
-public struct SDKFailedWindow: Encodable, Equatable {
+/// Reported on the pull's final upload; the backend marks the historical pull as failed.
+public struct SDKSkippedWindow: Codable, Equatable {
   public static let maxErrorDetailsLength = 1024
 
   public let startDate: Date

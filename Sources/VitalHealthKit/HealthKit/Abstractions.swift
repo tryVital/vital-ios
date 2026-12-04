@@ -504,27 +504,18 @@ struct VitalClientProtocol {
     _ timeZone: TimeZone,
     _ isFinalChunk: Bool,
     _ prioritizedWindow: SDKPrioritizedWindow?,
-    _ historicalPullID: UUID?
+    _ historicalPullID: UUID?,
+    _ skippedWindows: [SDKSkippedWindow]?
   ) async throws -> Void
   var checkConnectedSource: (Provider.Slug, [String]?) async throws -> Void
   var sdkStateSync: (UserSDKSyncStateBody) async throws -> UserSDKSyncStateResponse
   var sdkStartHistoricalStage: (UserSDKHistoricalStageBeginBody) async throws -> UUID?
   var deregisterProvider: (Provider.Slug) async throws -> Void
-  /// Reports a skipped historical window with an empty upload to the resource's endpoint.
-  var postFailedWindow: (
-    _ data: ProcessedResourceData,
-    _ stage: TaggedPayload.Stage,
-    _ timeZone: TimeZone,
-    _ isFinalChunk: Bool,
-    _ prioritizedWindow: SDKPrioritizedWindow?,
-    _ historicalPullID: UUID?,
-    _ failedWindow: SDKFailedWindow
-  ) async throws -> Void
 }
 
 extension VitalClientProtocol {
   static var live: VitalClientProtocol {
-    .init { data, stage, provider, timeZone, isFinalChunk, prioritizedWindow, historicalPullID in
+    .init { data, stage, provider, timeZone, isFinalChunk, prioritizedWindow, historicalPullID, skippedWindows in
       switch data {
         case let .summary(summaryData):
           try await VitalClient.shared.summary.post(
@@ -534,7 +525,8 @@ extension VitalClientProtocol {
             timeZone: timeZone,
             isFinalChunk: isFinalChunk,
             prioritizedWindow: prioritizedWindow,
-            historicalPullID: historicalPullID
+            historicalPullID: historicalPullID,
+            skippedWindows: skippedWindows
           )
         case let .timeSeries(timeSeriesData):
           try await VitalClient.shared.timeSeries.post(
@@ -544,7 +536,8 @@ extension VitalClientProtocol {
             timeZone: timeZone,
             isFinalChunk: isFinalChunk,
             prioritizedWindow: prioritizedWindow,
-            historicalPullID: historicalPullID
+            historicalPullID: historicalPullID,
+            skippedWindows: skippedWindows
           )
       }
     } checkConnectedSource: { provider, grantedPermissions in
@@ -555,37 +548,11 @@ extension VitalClientProtocol {
       try await VitalClient.shared.user.sdkStartHistoricalStage(body: body)
     } deregisterProvider: { provider in
       try await VitalClient.shared.user.deregisterProvider(provider: provider)
-    } postFailedWindow: { data, stage, timeZone, isFinalChunk, prioritizedWindow, historicalPullID, failedWindow in
-      switch data {
-      case let .summary(summaryData):
-        try await VitalClient.shared.summary.post(
-          summaryData,
-          stage: stage,
-          provider: .appleHealthKit,
-          timeZone: timeZone,
-          isFinalChunk: isFinalChunk,
-          prioritizedWindow: prioritizedWindow,
-          historicalPullID: historicalPullID,
-          failedWindow: failedWindow
-        )
-
-      case let .timeSeries(timeSeriesData):
-        try await VitalClient.shared.timeSeries.post(
-          timeSeriesData,
-          stage: stage,
-          provider: .appleHealthKit,
-          timeZone: timeZone,
-          isFinalChunk: isFinalChunk,
-          prioritizedWindow: prioritizedWindow,
-          historicalPullID: historicalPullID,
-          failedWindow: failedWindow
-        )
-      }
     }
   }
   
   static var debug: VitalClientProtocol {
-    .init { _, _, _, _, _, _, _ in
+    .init { _, _, _, _, _, _, _, _ in
       return ()
     } checkConnectedSource: { _, _ in
       return
@@ -595,8 +562,6 @@ extension VitalClientProtocol {
       return UUID()
     } deregisterProvider: { _ in
       fatalError()
-    } postFailedWindow: { _, _, _, _, _, _, _ in
-      return ()
     }
   }
 }

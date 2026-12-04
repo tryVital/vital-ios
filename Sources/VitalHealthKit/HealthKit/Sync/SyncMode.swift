@@ -71,4 +71,5 @@ struct UploadPolicy {
   let historicalPullID: UUID?
   let isFinal: (_ hasMore: Bool) -> Bool
   let prioritizedWindow: (_ hasMore: Bool) -> SDKPrioritizedWindow?
+  let skippedWindows: (_ hasMore: Bool) -> [SDKSkippedWindow]?
 }

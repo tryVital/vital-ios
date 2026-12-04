@@ -287,7 +287,8 @@ extension VitalHealthKitClient {
           upload.timeZone ?? .current,
           upload.isFinal(hasMore),
           upload.prioritizedWindow(hasMore),
-          upload.historicalPullID
+          upload.historicalPullID,
+          upload.skippedWindows(hasMore)
         )
         didPost = true
       } else {

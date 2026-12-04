@@ -32,7 +32,8 @@ struct RollingSyncMode: SyncMode {
       failFast: false,
       historicalPullID: nil,
       isFinal: { hasMore in !hasMore },
-      prioritizedWindow: { _ in nil }
+      prioritizedWindow: { _ in nil },
+      skippedWindows: { _ in nil }
     )
 
     return SyncPlan(

@@ -291,7 +291,7 @@ final class HistoricalBackfillCoordinator {
         && resources.contains(VitalHealthKitStore.remapResource(.workoutStream))
       let mode = HistoricalWindowMode(client: client, backfill: before, reportsProgress: !waitsForStreams)
 
-      // A skipped window only retries its report, never its read.
+      // A skipped window only retries its closing upload, never its read.
       if let failure = before.skippedFailure {
         if try await !closeSkippedWindow(resource, failure: failure, mode: mode, tags: tags) {
           excludeFailedResource(resource)
@@ -350,8 +350,8 @@ final class HistoricalBackfillCoordinator {
     }
   }
 
-  /// Sends the skipped window's `failed_window` report. Returns whether the window advanced.
-  /// A failed report leaves the window skipped, to be reported again at the next opportunity.
+  /// Closes the skipped window. Returns whether the window advanced.
+  /// A failed closing upload leaves the window skipped, to be closed again at the next opportunity.
   private func closeSkippedWindow(
     _ resource: RemappedVitalResource,
     failure: WindowFailure,
@@ -369,7 +369,7 @@ final class HistoricalBackfillCoordinator {
       }
 
       let syncID = mode.syncID(for: resource, tags: tags)
-      SyncProgressStore.shared.recordError(syncID, error, context: "Reporting skipped historical window")
+      SyncProgressStore.shared.recordError(syncID, error, context: "Closing skipped historical window")
       return false
     }
   }

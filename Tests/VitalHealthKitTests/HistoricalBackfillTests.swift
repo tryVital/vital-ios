@@ -236,7 +236,7 @@ final class HistoricalBackfillTests: XCTestCase {
       VitalResource.vitals(.heartRate).backfillType: UUID(),
     ]
     var uploads: [(Bool, SDKPrioritizedWindow?)] = []
-    backend.post = { data, _, _, _, final, prioritizedWindow, pullID in
+    backend.post = { data, _, _, _, final, prioritizedWindow, pullID, _ in
       let resource: VitalResource
       if case .summary(.body(_)) = data {
         resource = .body
@@ -327,7 +327,7 @@ final class HistoricalBackfillTests: XCTestCase {
     var fail = true
     var registrations = 0
     let registeredID = UUID()
-    backend.post = { _, _, _, _, _, _, pullID in
+    backend.post = { _, _, _, _, _, _, pullID, _ in
       XCTAssertEqual(pullID, registeredID)
       if fail {
         throw URLError(.networkConnectionLost)
@@ -364,7 +364,7 @@ final class HistoricalBackfillTests: XCTestCase {
     var backend = VitalClientProtocol.debug
     let pullID = UUID()
     var uploads: [(Bool, Bool)] = []
-    backend.post = { _, _, _, _, final, prioritizedWindow, uploadPullID in
+    backend.post = { _, _, _, _, final, prioritizedWindow, uploadPullID, _ in
       // Workouts and their streams both upload to the workouts endpoint and share one pull.
       XCTAssertEqual(uploadPullID, pullID)
       uploads.append((final, prioritizedWindow?.done == true))
@@ -413,7 +413,7 @@ final class HistoricalBackfillTests: XCTestCase {
       }
       return trackedID
     }
-    backend.post = { _, _, _, _, _, prioritizedWindow, pullID in
+    backend.post = { _, _, _, _, _, prioritizedWindow, pullID, _ in
       markers.append(prioritizedWindow)
       uploadIDs.append(pullID)
       if failUpload {
@@ -462,7 +462,7 @@ final class HistoricalBackfillTests: XCTestCase {
     }
     var backend = VitalClientProtocol.debug
     var attempts = 0
-    backend.post = { _, _, _, _, _, _, _ in
+    backend.post = { _, _, _, _, _, _, _, _ in
       attempts += 1
       try await Task.sleep(nanoseconds: 10_000_000)
       throw URLError(.networkConnectionLost)
@@ -549,7 +549,7 @@ final class HistoricalBackfillTests: XCTestCase {
     var historyCancelled = false
     var backend = VitalClientProtocol.debug
     backend.sdkStartHistoricalStage = { _ in nil }
-    backend.post = { data, stage, _, _, _, _, _ in
+    backend.post = { data, stage, _, _, _, _, _, _ in
       switch stage {
       case .daily:
         await MainActor.run { uploads.append((.daily, data.name)) }
@@ -606,7 +606,7 @@ final class HistoricalBackfillTests: XCTestCase {
 
     var uploads: [Stage] = []
     var backend = VitalClientProtocol.debug
-    backend.post = { data, stage, _, _, _, prioritizedWindow, _ in
+    backend.post = { data, stage, _, _, _, prioritizedWindow, _, _ in
       switch stage {
       case .daily:
         XCTAssertEqual(data, payload)
@@ -614,7 +614,8 @@ final class HistoricalBackfillTests: XCTestCase {
 
       case .historical:
         uploads.append(.historical)
-        if prioritizedWindow != nil {
+        // The window's samples are rejected; the skipped window's empty closing upload is not.
+        if prioritizedWindow != nil, data == payload {
           throw NetworkError(url: nil, headers: [:], statusCode: 422, payload: nil)
         }
       }
@@ -640,7 +641,11 @@ final class HistoricalBackfillTests: XCTestCase {
       XCTAssertEqual(daily.query.lowerBound, cutoff)
       XCTAssertGreaterThanOrEqual(daily.query.upperBound, startedAt)
       XCTAssertLessThanOrEqual(daily.query.upperBound, Date())
-      XCTAssertEqual(uploads, [.daily, .historical])
+      if attempt < 3 {
+        XCTAssertEqual(uploads, [.daily, .historical])
+      } else {
+        XCTAssertEqual(uploads, [.daily, .historical, .historical])
+      }
       XCTAssertFalse(storage.historicalStageDone(for: resource))
 
       let saved = try XCTUnwrap(storage.historicalBackfill(for: resource))
@@ -691,7 +696,7 @@ final class HistoricalBackfillTests: XCTestCase {
     var error = transientErrors[0]
     var backend = VitalClientProtocol.debug
     backend.sdkStartHistoricalStage = { _ in nil }
-    backend.post = { _, _, _, _, _, _, _ in throw error }
+    backend.post = { _, _, _, _, _, _, _, _ in throw error }
     let client = VitalHealthKitClient(
       configuration: .init(value: .init()),
       store: store,
@@ -803,7 +808,7 @@ final class HistoricalBackfillTests: XCTestCase {
       var finalMarkers = 0
       var backend = VitalClientProtocol.debug
       backend.sdkStartHistoricalStage = { _ in nil }
-      backend.post = { _, stage, _, _, final, _, _ in
+      backend.post = { _, stage, _, _, final, _, _, _ in
         if case let .historical(start, actualEnd) = stage {
           XCTAssertEqual(start, storage.getLocalSyncState()!.historicalStartDate(for: .body))
           XCTAssertEqual(actualEnd, end)
@@ -861,7 +866,7 @@ final class HistoricalBackfillTests: XCTestCase {
     backend.sdkStartHistoricalStage = { body in
       return nil
     }
-    backend.post = { _, _, _, _, _, _, _ in if failUpload { throw URLError(.networkConnectionLost) } }
+    backend.post = { _, _, _, _, _, _, _, _ in if failUpload { throw URLError(.networkConnectionLost) } }
     backend.sdkStateSync = { _ in throw URLError(.networkConnectionLost) }
     let client = VitalHealthKitClient(configuration: .init(value: .init()), store: store, storage: storage, vitalClient: backend)
     let first = try await client.history.syncHistoricalWindows([])
@@ -913,7 +918,7 @@ final class HistoricalBackfillTests: XCTestCase {
 
       return replacementID
     }
-    backend.post = { _, _, _, _, final, prioritizedWindow, pullID in
+    backend.post = { _, _, _, _, final, prioritizedWindow, pullID, _ in
       uploads.append((pullID, final))
       if prioritizedWindow == nil && !rejected {
         rejected = true
@@ -977,7 +982,7 @@ final class HistoricalBackfillTests: XCTestCase {
       registrations += 1
       return pullID
     }
-    backend.post = { _, _, _, _, _, prioritizedWindow, _ in
+    backend.post = { _, _, _, _, _, prioritizedWindow, _, _ in
       if prioritizedWindow == nil {
         throw historicalConflict(nil)
       }
@@ -1161,7 +1166,7 @@ final class HistoricalBackfillTests: XCTestCase {
     days: Int = 90,
     pullID: UUID? = UUID(),
     read: @escaping () -> Void = {},
-    report: @escaping (FailedWindowReport) throws -> Void = { _ in }
+    upload: @escaping (HistoricalUpload) throws -> Void = { _ in }
   ) throws -> (VitalHealthKitClient, VitalHealthKitStorage, ProtectedBox<Bool>) {
     let local = state(days: days)
     let storage = VitalHealthKitStorage(storage: .debug)
@@ -1181,14 +1186,14 @@ final class HistoricalBackfillTests: XCTestCase {
 
     var backend = VitalClientProtocol.debug
     backend.sdkStartHistoricalStage = { _ in pullID }
-    backend.postFailedWindow = { data, _, _, final, prioritizedWindow, pullID, failedWindow in
-      try report(
-        FailedWindowReport(
+    backend.post = { data, _, _, _, final, prioritizedWindow, pullID, skippedWindows in
+      try upload(
+        HistoricalUpload(
           data: data,
           final: final,
           marker: prioritizedWindow,
           pullID: pullID,
-          failedWindow: failedWindow
+          skippedWindows: skippedWindows
         )
       )
     }
@@ -1208,48 +1213,62 @@ final class HistoricalBackfillTests: XCTestCase {
     return (client, storage, fail)
   }
 
-  // MARK: Skipped windows are reported
+  // MARK: Skipped windows are reported on the final upload
 
-  func testSkippedWindowIsReportedAsFailedWindow() async throws {
+  func testSkippedWindowIsReportedOnTheFinalUpload() async throws {
     let pullID = UUID()
-    var reports: [FailedWindowReport] = []
-    let (client, storage, _) = try windowFailureClient(
+    var uploads: [HistoricalUpload] = []
+    let (client, storage, fail) = try windowFailureClient(
       NetworkError(url: nil, headers: [:], statusCode: 422, payload: Data("bad sample".utf8)),
       pullID: pullID,
-      report: { reports.append($0) }
+      upload: { uploads.append($0) }
     )
     let resource = VitalHealthKitStore.remapResource(.body)
     let recent = try XCTUnwrap(storage.historicalBackfill(for: resource))
     XCTAssertTrue(recent.isRecent)
+    XCTAssertFalse(recent.isFinal)
 
     for _ in 1...3 {
       _ = try await client.history.syncHistoricalWindows([])
     }
 
-    XCTAssertEqual(reports.count, 1)
-    let report = try XCTUnwrap(reports.first)
-    XCTAssertEqual(report.data, .summary(.body(BodyPatch(timeZones: [:]))))
-    XCTAssertEqual(report.pullID, pullID)
-    XCTAssertEqual(report.failedWindow.startDate, recent.windowStart)
-    XCTAssertEqual(report.failedWindow.endDate, recent.windowEnd)
-    XCTAssertEqual(report.failedWindow.errorType, "http_422")
-    XCTAssertFalse(report.failedWindow.errorDetails.isEmpty)
-
-    // The skipped recent window still closes the prioritized window.
-    XCTAssertEqual(report.marker?.done, true)
-    XCTAssertFalse(report.final)
+    // The skipped recent window still closes the prioritized window,
+    // but skipped windows are reported only on the final upload.
+    XCTAssertEqual(uploads.count, 1)
+    let closing = try XCTUnwrap(uploads.first)
+    XCTAssertEqual(closing.data, .summary(.body(BodyPatch(timeZones: [:]))))
+    XCTAssertEqual(closing.pullID, pullID)
+    XCTAssertEqual(closing.marker?.done, true)
+    XCTAssertFalse(closing.final)
+    XCTAssertNil(closing.skippedWindows)
 
     let advanced = try XCTUnwrap(storage.historicalBackfill(for: resource))
     XCTAssertEqual(advanced.windowEnd, recent.windowStart)
     XCTAssertNil(advanced.skippedFailure)
+
+    fail.set(value: false)
+    _ = try await client.history.syncHistoricalWindows([])
+    XCTAssertTrue(storage.historicalStageDone(for: resource))
+
+    let final = try XCTUnwrap(uploads.last)
+    XCTAssertTrue(final.final)
+    let skipped = try XCTUnwrap(final.skippedWindows)
+    XCTAssertEqual(skipped.count, 1)
+    XCTAssertEqual(skipped.first?.startDate, recent.windowStart)
+    XCTAssertEqual(skipped.first?.endDate, recent.windowEnd)
+    XCTAssertEqual(skipped.first?.errorType, "http_422")
+    XCTAssertEqual(skipped.first?.errorDetails.isEmpty, false)
+
+    // Only the final upload carries them.
+    XCTAssertTrue(uploads.dropLast().allSatisfy { $0.skippedWindows == nil })
   }
 
-  func testSkippedOldestWindowStillSendsTheFinalUpload() async throws {
-    var reports: [FailedWindowReport] = []
+  func testSkippedOldestWindowSendsAnEmptyFinalUploadWithTheSkippedWindows() async throws {
+    var uploads: [HistoricalUpload] = []
     let (client, storage, _) = try windowFailureClient(
       HKError(.errorInvalidArgument),
       days: 20,
-      report: { reports.append($0) }
+      upload: { uploads.append($0) }
     )
     let resource = VitalHealthKitStore.remapResource(.body)
     let only = try XCTUnwrap(storage.historicalBackfill(for: resource))
@@ -1259,20 +1278,99 @@ final class HistoricalBackfillTests: XCTestCase {
       _ = try await client.history.syncHistoricalWindows([])
     }
 
-    XCTAssertEqual(reports.map(\.final), [true])
-    XCTAssertEqual(reports.first?.failedWindow.errorType, "healthkit_invalid_argument")
+    XCTAssertEqual(uploads.map(\.final), [true])
+    XCTAssertEqual(uploads.first?.data, .summary(.body(BodyPatch(timeZones: [:]))))
+    XCTAssertEqual(uploads.first?.skippedWindows?.map(\.errorType), ["healthkit_invalid_argument"])
     XCTAssertTrue(storage.historicalStageDone(for: resource))
   }
 
-  func testFailedReportRetriesOnlyTheReport() async throws {
-    var reportAttempts = 0
+  func testSkippedMiddleWindowAdvancesWithoutAnUpload() async throws {
+    var uploads: [HistoricalUpload] = []
+    let (client, storage, fail) = try windowFailureClient(
+      NetworkError(url: nil, headers: [:], statusCode: 400, payload: nil),
+      days: 120,
+      upload: { uploads.append($0) }
+    )
+    let resource = VitalHealthKitStore.remapResource(.body)
+
+    // Run only the recent window.
+    fail.set(value: false)
+    let recent = try XCTUnwrap(storage.historicalBackfill(for: resource))
+    let mode = HistoricalWindowMode(client: client, backfill: recent, reportsProgress: true)
+    _ = await client.run(resource, [], mode: mode)
+    let middle = try XCTUnwrap(storage.historicalBackfill(for: resource))
+    XCTAssertEqual(middle.windowEnd, recent.windowStart)
+    XCTAssertFalse(middle.isRecent)
+    XCTAssertFalse(middle.isFinal)
+    let uploadsBeforeSkip = uploads.count
+
+    fail.set(value: true)
+    for _ in 1...3 {
+      _ = try await client.history.syncHistoricalWindows([])
+    }
+
+    XCTAssertEqual(uploads.count, uploadsBeforeSkip)
+    let advanced = try XCTUnwrap(storage.historicalBackfill(for: resource))
+    XCTAssertEqual(advanced.windowEnd, middle.windowStart)
+    XCTAssertEqual(storage.historicalPull(for: .body)?.skippedWindows.map(\.endDate), [middle.windowEnd])
+  }
+
+  func testSkippedWindowsSurviveReRegistration() async throws {
+    var uploads: [HistoricalUpload] = []
+    let (client, storage, fail) = try windowFailureClient(
+      NetworkError(url: nil, headers: [:], statusCode: 413, payload: nil),
+      upload: { uploads.append($0) }
+    )
+    let resource = VitalHealthKitStore.remapResource(.body)
+    for _ in 1...3 {
+      _ = try await client.history.syncHistoricalWindows([])
+    }
+
+    let before = try XCTUnwrap(storage.historicalPull(for: .body))
+    XCTAssertEqual(before.skippedWindows.count, 1)
+
+    // The backend rejected our pull: the next window registers again with a new key.
+    let backfill = try XCTUnwrap(storage.historicalBackfill(for: resource))
+    let mode = HistoricalWindowMode(client: client, backfill: backfill, reportsProgress: true)
+    try mode.forgetPullID(for: resource)
+
+    fail.set(value: false)
+    _ = try await client.history.syncHistoricalWindows([])
+
+    let after = try XCTUnwrap(storage.historicalPull(for: .body))
+    XCTAssertNotEqual(after.idempotencyKey, before.idempotencyKey)
+    XCTAssertNotNil(after.pullID)
+    XCTAssertEqual(after.skippedWindows, before.skippedWindows)
+    XCTAssertEqual(uploads.last?.final, true)
+    XCTAssertEqual(uploads.last?.skippedWindows, before.skippedWindows)
+  }
+
+  func testSkippedWindowsAreNotSentWithoutATrackedPull() async throws {
+    var uploads: [HistoricalUpload] = []
+    let (client, storage, _) = try windowFailureClient(
+      HKError(.errorInvalidArgument),
+      days: 20,
+      pullID: nil,
+      upload: { uploads.append($0) }
+    )
+    for _ in 1...3 {
+      _ = try await client.history.syncHistoricalWindows([])
+    }
+
+    XCTAssertEqual(uploads.map(\.final), [true])
+    XCTAssertNil(uploads.first?.skippedWindows)
+    XCTAssertTrue(storage.historicalStageDone(for: VitalHealthKitStore.remapResource(.body)))
+  }
+
+  func testFailedClosingUploadRetriesOnlyTheUpload() async throws {
+    var uploadAttempts = 0
     var reads = 0
     let (client, storage, _) = try windowFailureClient(
       EncodingError.invalidValue(Double.nan, .init(codingPath: [], debugDescription: "NaN")),
       read: { reads += 1 },
-      report: { _ in
-        reportAttempts += 1
-        if reportAttempts == 1 {
+      upload: { _ in
+        uploadAttempts += 1
+        if uploadAttempts == 1 {
           throw URLError(.notConnectedToInternet)
         }
       }
@@ -1284,19 +1382,21 @@ final class HistoricalBackfillTests: XCTestCase {
       _ = try await client.history.syncHistoricalWindows([])
     }
 
-    // The report failed, so the window waits as skipped instead of advancing silently.
+    // The closing upload failed, so the window waits as skipped instead of advancing silently.
     let pending = try XCTUnwrap(storage.historicalBackfill(for: resource))
     XCTAssertEqual(pending.windowEnd, skipped.windowEnd)
     XCTAssertEqual(pending.skippedFailure?.errorType, "encoding")
     XCTAssertEqual(reads, 3)
 
     _ = try await client.history.syncHistoricalWindows([])
-    XCTAssertEqual(reportAttempts, 2)
+    XCTAssertEqual(uploadAttempts, 2)
     let advanced = try XCTUnwrap(storage.historicalBackfill(for: resource))
     XCTAssertEqual(advanced.windowEnd, skipped.windowStart)
 
-    // Retrying the report did not read the skipped window again. The next window was read once.
+    // Retrying the upload did not read the skipped window again, nor record it twice.
+    // The next window was read once.
     XCTAssertEqual(reads, 4)
+    XCTAssertEqual(storage.historicalPull(for: .body)?.skippedWindows.count, 1)
   }
 
   func testSkippedStreamWindowDropsTheWorkoutsThatFailedIt() async throws {
@@ -1315,21 +1415,24 @@ final class HistoricalBackfillTests: XCTestCase {
     )
     await worklist.enqueue([poisoned], lane: .history)
 
-    var reports: [FailedWindowReport] = []
-    let (client, _, _) = try windowFailureClient(
+    var uploads: [HistoricalUpload] = []
+    let (client, storage, _) = try windowFailureClient(
       EncodingError.invalidValue(Double.nan, .init(codingPath: [], debugDescription: "NaN")),
       resource: .workoutStream,
-      report: { reports.append($0) }
+      upload: { uploads.append($0) }
     )
 
     for _ in 1...3 {
       _ = try await client.history.syncHistoricalWindows([])
     }
 
-    XCTAssertEqual(reports.count, 1)
-    XCTAssertEqual(reports.first?.data, .summary(.workoutStream(WorkoutStreamPatch(workouts: []))))
+    XCTAssertEqual(uploads.count, 1)
+    XCTAssertEqual(uploads.first?.data, .summary(.workoutStream(WorkoutStreamPatch(workouts: []))))
     let remaining = await worklist.snapshot(lane: .history)
     XCTAssertTrue(remaining.isEmpty)
+
+    // Recorded on the shared workouts pull.
+    XCTAssertEqual(storage.historicalPull(for: .workouts)?.skippedWindows.count, 1)
   }
 
   func testEveryHistoricalResourceHasAnEmptyHistoricalPayload() {
@@ -1345,29 +1448,39 @@ final class HistoricalBackfillTests: XCTestCase {
     }
   }
 
-  func testFailedWindowEncodesAndTruncatesDetails() throws {
+  func testPullFromBeforeSkippedWindowsDecodes() throws {
+    let legacy = Data("""
+    {"historyStart": 0, "historyEnd": 86400, "idempotencyKey": "\(UUID().uuidString)"}
+    """.utf8)
+    let pull = try JSONDecoder().decode(HistoricalPull.self, from: legacy)
+    XCTAssertEqual(pull.skippedWindows, [])
+  }
+
+  func testSkippedWindowsEncodeAndTruncateDetails() throws {
     let longDetails = String(repeating: "é", count: 2_000)
-    let failedWindow = SDKFailedWindow(
+    let skippedWindow = SDKSkippedWindow(
       startDate: Date(timeIntervalSince1970: 0),
       endDate: Date(timeIntervalSince1970: 86_400),
       errorType: "http_422",
       errorDetails: longDetails
     )
-    XCTAssertEqual(failedWindow.errorDetails.unicodeScalars.count, SDKFailedWindow.maxErrorDetailsLength)
+    XCTAssertEqual(skippedWindow.errorDetails.unicodeScalars.count, SDKSkippedWindow.maxErrorDetailsLength)
 
     let payload = TaggedPayload(
       stage: .historical(start: Date(timeIntervalSince1970: 0), end: Date(timeIntervalSince1970: 86_400)),
       timeZone: TimeZone(identifier: "UTC")!,
       data: VitalAnyEncodable([String]()),
-      failedWindow: failedWindow
+      skippedWindows: [skippedWindow]
     )
     let encoder = JSONEncoder()
     encoder.keyEncodingStrategy = .convertToSnakeCase
     encoder.dateEncodingStrategy = .iso8601
     let json = try XCTUnwrap(JSONSerialization.jsonObject(with: encoder.encode(payload)) as? [String: Any])
-    let encoded = try XCTUnwrap(json["failed_window"] as? [String: Any])
-    XCTAssertEqual(Set(encoded.keys), ["start_date", "end_date", "error_type", "error_details"])
-    XCTAssertEqual(encoded["error_type"] as? String, "http_422")
+    XCTAssertNil(json["failed_window"])
+    let encoded = try XCTUnwrap(json["skipped_windows"] as? [[String: Any]])
+    XCTAssertEqual(encoded.count, 1)
+    XCTAssertEqual(Set(encoded[0].keys), ["start_date", "end_date", "error_type", "error_details"])
+    XCTAssertEqual(encoded[0]["error_type"] as? String, "http_422")
   }
 
   // MARK: Shared workouts pull
@@ -1635,7 +1748,7 @@ final class HistoricalBackfillTests: XCTestCase {
     backend.sdkStartHistoricalStage = { body in
       register(body)
     }
-    backend.post = { data, _, _, _, final, prioritizedWindow, pullID in
+    backend.post = { data, _, _, _, final, prioritizedWindow, pullID, _ in
       var isStream = false
       if case .summary(.workoutStream) = data {
         isStream = true
@@ -1772,7 +1885,7 @@ final class HistoricalBackfillTests: XCTestCase {
         registrations += 1
         return nil
       }
-      backend.post = { _, _, _, _, _, _, _ in uploads += 1 }
+      backend.post = { _, _, _, _, _, _, _, _ in uploads += 1 }
       let client = VitalHealthKitClient(
         configuration: .init(value: .init()),
         store: store,
@@ -1839,7 +1952,7 @@ final class HistoricalBackfillTests: XCTestCase {
       XCTFail("Expected no historical stage registration")
       return nil
     }
-    backend.post = { data, stage, _, _, _, _, _ in
+    backend.post = { data, stage, _, _, _, _, _, _ in
       guard case .daily = stage else {
         XCTFail("Expected a daily upload after revalidation")
         return
@@ -1948,7 +2061,7 @@ final class HistoricalBackfillTests: XCTestCase {
     }
     var backend = VitalClientProtocol.debug
     var recent = 0
-    backend.post = { _, _, _, _, _, prioritizedWindow, _ in
+    backend.post = { _, _, _, _, _, prioritizedWindow, _, _ in
       if prioritizedWindow?.done == true {
         await MainActor.run { recent += 1 }
       }
@@ -1999,7 +2112,7 @@ final class HistoricalBackfillTests: XCTestCase {
     var backend = VitalClientProtocol.debug
     var recent = 0
     var final = 0
-    backend.post = { _, _, _, _, isFinal, prioritizedWindow, _ in
+    backend.post = { _, _, _, _, isFinal, prioritizedWindow, _, _ in
       if isFinal { final += 1 }
       if prioritizedWindow?.done == true {
         recent += 1
@@ -2048,7 +2161,7 @@ final class HistoricalBackfillTests: XCTestCase {
       XCTAssertNil(body.idempotencyKey)
       return nil
     }
-    backend.post = { _, _, _, _, final, prioritizedWindow, pullID in
+    backend.post = { _, _, _, _, final, prioritizedWindow, pullID, _ in
       XCTAssertTrue(final)
       XCTAssertNil(prioritizedWindow)
       XCTAssertNil(pullID)
@@ -2115,10 +2228,10 @@ private struct WorkoutPullUpload {
   let pullID: UUID?
 }
 
-private struct FailedWindowReport {
+private struct HistoricalUpload {
   let data: ProcessedResourceData
   let final: Bool
   let marker: SDKPrioritizedWindow?
   let pullID: UUID?
-  let failedWindow: SDKFailedWindow
+  let skippedWindows: [SDKSkippedWindow]?
 }

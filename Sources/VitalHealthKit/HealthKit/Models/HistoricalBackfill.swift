@@ -13,8 +13,8 @@ struct HistoricalBackfill: Codable {
   var windowEnd: Date
   var completed = false
   var failedAttempts = 0
-  /// Set when the window was skipped after irrecoverable failures but not yet reported.
-  /// The window only advances after its `failed_window` upload succeeds.
+  /// Set when the window was skipped after irrecoverable failures but not yet closed.
+  /// The window only advances after the upload it owed, if any, succeeds.
   var skippedFailure: WindowFailure? = nil
 
   var calendar: Calendar {
@@ -164,12 +164,22 @@ struct HistoricalPull: Codable, Equatable {
   var idempotencyKey = UUID()
   /// `nil` until the backend tracks the pull, or after it rejected the pull with a coded 409.
   var pullID: UUID? = nil
+  /// Windows of any resource of this pull skipped after irrecoverable failures, reported
+  /// in `skipped_windows` on the pull's final upload. They outlive re-registration.
+  var skippedWindows: [SDKSkippedWindow] = []
 
-  init(historyStart: Date, historyEnd: Date, idempotencyKey: UUID = UUID(), pullID: UUID? = nil) {
+  init(
+    historyStart: Date,
+    historyEnd: Date,
+    idempotencyKey: UUID = UUID(),
+    pullID: UUID? = nil,
+    skippedWindows: [SDKSkippedWindow] = []
+  ) {
     self.historyStart = historyStart
     self.historyEnd = historyEnd
     self.idempotencyKey = idempotencyKey
     self.pullID = pullID
+    self.skippedWindows = skippedWindows
   }
 
   init(from decoder: Decoder) throws {
@@ -178,10 +188,11 @@ struct HistoricalPull: Codable, Equatable {
     historyEnd = try container.decode(Date.self, forKey: .historyEnd)
     idempotencyKey = try container.decodeIfPresent(UUID.self, forKey: .idempotencyKey) ?? UUID()
     pullID = try container.decodeIfPresent(UUID.self, forKey: .pullID)
+    skippedWindows = try container.decodeIfPresent([SDKSkippedWindow].self, forKey: .skippedWindows) ?? []
   }
 }
 
-/// Why a historical window was skipped, as reported in `failed_window`.
+/// Why a historical window was skipped, as reported in `skipped_windows`.
 struct WindowFailure: Codable, Equatable {
   let errorType: String
   let errorDetails: String

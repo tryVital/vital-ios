@@ -24,7 +24,7 @@ public extension VitalClient.Summary {
     isFinalChunk: Bool = true,
     prioritizedWindow: SDKPrioritizedWindow? = nil,
     historicalPullID: UUID? = nil,
-    failedWindow: SDKFailedWindow? = nil
+    skippedWindows: [SDKSkippedWindow]? = nil
   ) async throws -> Void {
     let userId = try await self.client.getUserId()
     let configuration = await self.client.configuration.get()
@@ -37,7 +37,7 @@ public extension VitalClient.Summary {
       isFinalChunk: isFinalChunk,
       prioritizedWindow: prioritizedWindow,
       historicalPullID: historicalPullID,
-      failedWindow: failedWindow
+      skippedWindows: skippedWindows
     )
     
     let prefix: String = "/\(configuration.apiVersion)/\(self.resource)/"

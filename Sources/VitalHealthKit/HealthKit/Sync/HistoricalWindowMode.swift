@@ -24,6 +24,10 @@ struct HistoricalWindowMode: SyncMode {
     _ = try currentWindow(for: resource)
     let state = try await client.getLocalSyncState(syncID: syncID)
     let pullID = try await registeredPullID(for: resource)
+    let skippedWindows = reportedSkippedWindows(for: resource, pullID: pullID)
+    let isFinal = { (hasMore: Bool) in
+      !hasMore && backfill.isFinal && reportsProgress
+    }
 
     let upload = UploadPolicy(
       stage: .historical(start: backfill.historyStart, end: backfill.historyEnd),
@@ -31,9 +35,7 @@ struct HistoricalWindowMode: SyncMode {
       emptyPayload: emptyPayload(for: resource.wrapped, workoutStream: state.params.workoutStream),
       failFast: true,
       historicalPullID: pullID,
-      isFinal: { hasMore in
-        !hasMore && backfill.isFinal && reportsProgress
-      },
+      isFinal: isFinal,
       prioritizedWindow: { hasMore in
         // The backend rejects a progress marker that no tracked pull can own.
         guard pullID != nil else {
@@ -41,6 +43,14 @@ struct HistoricalWindowMode: SyncMode {
         }
 
         return backfill.prioritizedWindow(done: !hasMore, reportsProgress: reportsProgress)
+      },
+      skippedWindows: { hasMore in
+        // The backend accepts skipped windows only on the final upload.
+        guard isFinal(hasMore) else {
+          return nil
+        }
+
+        return skippedWindows
       }
     )
 
@@ -73,6 +83,20 @@ struct HistoricalWindowMode: SyncMode {
     return pull.pullID
   }
 
+  /// The pull's skipped windows, if any. The backend accepts them only for a tracked pull.
+  private func reportedSkippedWindows(for resource: RemappedVitalResource, pullID: UUID?) -> [SDKSkippedWindow]? {
+    let backfillType = HistoricalBackfill.pullResource(for: resource.wrapped).backfillType
+    let skippedWindows = currentPull(backfillType).skippedWindows
+    guard
+      pullID != nil,
+      !skippedWindows.isEmpty
+    else {
+      return nil
+    }
+
+    return skippedWindows
+  }
+
   /// The stored pull for this backfill's range. A new range starts a new pull.
   private func currentPull(_ backfillType: BackfillType) -> HistoricalPull {
     if
@@ -97,37 +121,38 @@ struct HistoricalWindowMode: SyncMode {
     try client.storage.setHistoricalPull(pull, for: backfillType)
   }
 
-  /// Reports this window as skipped with a `failed_window` upload, then advances past it.
+  /// Records this window as skipped on the pull, then advances past it.
   ///
-  /// The upload carries any progress marker the window owed, so the backend can still settle
-  /// the pull, which it marks as failed. Throws, without advancing, if the upload fails.
+  /// The pull's final upload reports every skipped window, and the backend marks the pull as failed.
+  /// A skipped window still sends, empty, any progress marker or final upload it owed,
+  /// so the backend can settle the pull. Throws, without advancing, if that upload fails.
   func closeSkippedWindow(_ resource: RemappedVitalResource, failure: WindowFailure) async throws {
     _ = try currentWindow(for: resource)
+    try recordSkippedWindow(resource, failure: failure)
     let pullID = try await registeredPullID(for: resource)
 
-    if let payload = Self.emptyHistoricalPayload(for: resource.wrapped) {
-      let prioritizedWindow: SDKPrioritizedWindow?
-      if pullID == nil {
-        prioritizedWindow = nil
-      } else {
-        prioritizedWindow = backfill.prioritizedWindow(done: true, reportsProgress: reportsProgress)
+    let isFinal = backfill.isFinal && reportsProgress
+    var prioritizedWindow: SDKPrioritizedWindow? = nil
+    if pullID != nil {
+      prioritizedWindow = backfill.prioritizedWindow(done: true, reportsProgress: reportsProgress)
+    }
+
+    let owesUpload = isFinal || prioritizedWindow?.done == true
+    if owesUpload, let payload = Self.emptyHistoricalPayload(for: resource.wrapped) {
+      var skippedWindows: [SDKSkippedWindow]? = nil
+      if isFinal {
+        skippedWindows = reportedSkippedWindows(for: resource, pullID: pullID)
       }
 
-      let failedWindow = SDKFailedWindow(
-        startDate: backfill.windowStart,
-        endDate: backfill.windowEnd,
-        errorType: failure.errorType,
-        errorDetails: failure.errorDetails
-      )
-
-      try await client.vitalClient.postFailedWindow(
+      try await client.vitalClient.post(
         payload,
         .historical(start: backfill.historyStart, end: backfill.historyEnd),
+        .appleHealthKit,
         TimeZone(identifier: backfill.timeZone) ?? .current,
-        backfill.isFinal && reportsProgress,
+        isFinal,
         prioritizedWindow,
         pullID,
-        failedWindow
+        skippedWindows
       )
     }
 
@@ -140,6 +165,25 @@ struct HistoricalWindowMode: SyncMode {
     }
 
     try checkpoint(resource)
+  }
+
+  /// Adds this window to the pull's skipped windows, once.
+  private func recordSkippedWindow(_ resource: RemappedVitalResource, failure: WindowFailure) throws {
+    let backfillType = HistoricalBackfill.pullResource(for: resource.wrapped).backfillType
+    var pull = currentPull(backfillType)
+    let skippedWindow = SDKSkippedWindow(
+      startDate: backfill.windowStart,
+      endDate: backfill.windowEnd,
+      errorType: failure.errorType,
+      errorDetails: failure.errorDetails
+    )
+
+    guard !pull.skippedWindows.contains(skippedWindow) else {
+      return
+    }
+
+    pull.skippedWindows.append(skippedWindow)
+    try client.storage.setHistoricalPull(pull, for: backfillType)
   }
 
   /// An empty upload to the endpoint that the resource's history uploads to.
