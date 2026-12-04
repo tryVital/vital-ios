@@ -1,0 +1,15 @@
+# Changelog
+
+## Unreleased
+
+- JWT session verification now reports `VitalJWTAuthError.keychainInaccessible` when protected data is unavailable. Retry after protected data becomes available; the session is preserved without a reset. Consumers with exhaustive switches over `VitalJWTAuthError` must handle this new public case.
+- The `identifyExternalUser` authentication callback must fetch and return credentials without invoking or awaiting SDK lifecycle operations (`signIn`, `signOut`, or `identifyExternalUser`), because session operations are serialized.
+- `VitalClient.status` now reports `.pendingReauthentication` for a JWT user whose refresh token was revoked. `.signedIn` remains set for that user, and while the Keychain is temporarily inaccessible. `.signedIn` is no longer set, and `currentUserId` is `nil`, when the JWT credentials are missing or belong to a different user.
+- The SDK now verifies the JWT session at launch and whenever protected data becomes available. A session whose credentials are missing or broken (e.g., after restoring a backup to a new device) is signed out automatically.
+- `identifyExternalUser` with the current external user re-authenticates if the JWT credentials are missing or pending reauthentication, instead of returning early. Switching from an API-key session to a JWT sign-in, or to a different API-key user or environment, signs out the previous session first.
+- Switching from an API-key session to a JWT sign-in fails with `VitalJWTAuthError.keychainInaccessible` before the first device unlock, and keeps the API-key session.
+- `signOut()` completes even if the Keychain credentials cannot be deleted; the leftover credentials are discarded later and never sign the user back in. Credentials are now removed before sign-out cleanup runs, so in-flight work fails with `VitalClient.Error.notConfigured`. `signOut()` waits for any in-progress `identifyExternalUser`, so calling it from the `authenticate` callback deadlocks.
+- Before the first device unlock, API calls throw `VitalJWTAuthError.keychainInaccessible` instead of `VitalKeychainError.interactionNotAllowed`.
+- Reinstalling the app no longer restores the previous JWT session from leftover Keychain items.
+- The deprecated `signIn(withRawToken:)` now persists the sign-in across launches even if the SDK was already configured, and signs out a previous API-key session first.
+- The Health SDK now cleans up the previous user's anchors and sync progress for sign-outs that happened before it was first used.

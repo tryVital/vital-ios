@@ -9,10 +9,7 @@ extension VitalClient {
     let environment = try detectEnvironment(fromCode: code)
     let credentials = try await exchangeInviteCode(code: code, environment: environment)
 
-    // Make sure client has been setup & automaticConfiguration has been ran once
-    _ = shared
-
-    try await VitalClient._privateSignIn(withRawToken: credentials.signInToken)
+    try await VitalClient.signInOutsideIdentify(withRawToken: credentials.signInToken)
     return InviteCodeMetadata(
       team: credentials.team,
       userId: credentials.userId,

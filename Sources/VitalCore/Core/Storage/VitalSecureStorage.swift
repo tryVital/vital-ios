@@ -1,19 +1,36 @@
 import Foundation
+import Security
 
 public struct Keychain {
-  var set: (Data, String) -> Void
+  var set: (Data, String) throws -> Void
   var get: (String) throws -> Data?
-  var clean: (String) -> Void
+  var clean: (String) throws -> Void
 
   public static var live: Keychain {
     let keychain: KeychainSwift = .init(keyPrefix: "vital_secure_storage_")
+    // Keep each operation paired with its result code when status reads race with writes.
+    let lock = NSLock()
     
     return .init { data, key in
-      keychain.set(data, forKey: key, withAccess: .accessibleAfterFirstUnlock)
+      try lock.withLock {
+        guard keychain.set(data, forKey: key, withAccess: .accessibleAfterFirstUnlock) else {
+          if keychain.lastResultCode == errSecInteractionNotAllowed {
+            throw VitalKeychainError.interactionNotAllowed
+          }
+          throw VitalKeychainError.otherError(keychain.lastResultCode)
+        }
+      }
     } get: { key in
-      try keychain.getData(key)
+      try lock.withLock { try keychain.getData(key) }
     } clean: { key in
-      keychain.delete(key)
+      try lock.withLock {
+        guard keychain.delete(key) || keychain.lastResultCode == errSecItemNotFound else {
+          if keychain.lastResultCode == errSecInteractionNotAllowed {
+            throw VitalKeychainError.interactionNotAllowed
+          }
+          throw VitalKeychainError.otherError(keychain.lastResultCode)
+        }
+      }
     }
   }
   
@@ -44,7 +61,7 @@ public class VitalSecureStorage: @unchecked Sendable {
 
   public func set<T: Encodable>(value: T, key: String) throws {
     let data = try encoder.encode(value)
-    keychain.set(data, key)
+    try keychain.set(data, key)
   }
   
   public func get<T: Decodable>(key: String) throws -> T? {
@@ -56,7 +73,11 @@ public class VitalSecureStorage: @unchecked Sendable {
   }
   
   public func clean(key: String) {
-    keychain.clean(key)
+    try? keychain.clean(key)
+  }
+
+  internal func remove(key: String) throws {
+    try keychain.clean(key)
   }
 }
 
