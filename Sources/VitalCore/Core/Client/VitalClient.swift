@@ -348,9 +348,7 @@ public enum AuthenticateRequest {
     case let .signInToken(rawToken):
       VitalLogger.core.info("authenticating with Sign In Token", source: "Identify")
 
-      if case .apiKey? = Current.startupParamsStorage.get()?.authStrategy {
-        try await client.signOutSession()
-      }
+      try await client.signOutAPIKeySessionForJWTSignIn()
 
       let claims: VitalSignInTokenClaims
 
@@ -393,13 +391,30 @@ public enum AuthenticateRequest {
     configuration: Configuration = .init()
   ) async throws {
 
+    try await signInOutsideIdentify(withRawToken: token, configuration: configuration)
+  }
+
+  /// Sign-in for entry points other than `identifyExternalUser`, i.e., the deprecated
+  /// `signIn(withRawToken:)` and `signInWithInviteCode`.
+  ///
+  /// Like `identifyExternalUser`, this holds the session gate, so that automatic invalidation
+  /// cannot sign out the user between the Keychain write and the startup params write.
+  @discardableResult
+  internal static func signInOutsideIdentify(
+    withRawToken token: String,
+    configuration: Configuration = .init()
+  ) async throws -> VitalSignInTokenClaims {
+
     // Make sure client has been setup & automaticConfiguration has been ran once
-    _ = shared
+    let client = shared
 
     try await sessionParkingLot.semaphore.acquire()
     defer { sessionParkingLot.semaphore.release() }
-    try await shared.reconcileJWTSession()
-    try await Self._privateSignIn(withRawToken: token, configuration: configuration)
+
+    try await client.reconcileJWTSession()
+    try await client.signOutAPIKeySessionForJWTSignIn()
+
+    return try await Self._privateSignIn(withRawToken: token, configuration: configuration)
   }
 
   @discardableResult
@@ -418,10 +433,16 @@ public enum AuthenticateRequest {
     // record is discarded as an orphan by migration on the next launch.
     // `identifyExternalUser` overwrites them with the external user ID afterwards.
     let userId = UUID(uuidString: claims.userId)!
-    let existingParams = Current.startupParamsStorage.get()
+
+    // Keep the external user ID only if the SDK user is unchanged.
+    var externalUserId: String? = nil
+    if let existingParams = Current.startupParamsStorage.get(), existingParams.userId == userId {
+      externalUserId = existingParams.externalUserId
+    }
+
     try Current.startupParamsStorage.set(
       SDKStartupParams(
-        externalUserId: existingParams?.userId == userId ? existingParams?.externalUserId : nil,
+        externalUserId: externalUserId,
         userId: userId,
         authStrategy: .jwt(claims.environment)
       )
@@ -516,6 +537,13 @@ public enum AuthenticateRequest {
     }
 
     return status
+  }
+
+  /// Changes every time the SDK signs out. Child SDKs compare it against the last sign-out they
+  /// have cleaned up for, to catch up with sign-outs that happened before they were initialized.
+  @_spi(VitalSDKInternals)
+  public static var signOutEpoch: UUID? {
+    Current.signOutEpochStorage.get()
   }
 
   public static var statusDidChange: AnyPublisher<Void, Never> {
@@ -862,6 +890,24 @@ public enum AuthenticateRequest {
   /// - parameter requireCredentialDeletion: When `true`, a failure to delete the JWT credentials
   ///   aborts the sign-out, preserving the session for a later retry. When `false`, the sign-out
   ///   proceeds, and the undeleted record is left for migration to discard as an orphan.
+  /// Called only while holding the session gate, before a JWT sign-in.
+  ///
+  /// An API-key session must be signed out before switching to JWT. Check that the Keychain is
+  /// accessible first: before first unlock, the JWT sign-in cannot persist its credentials, and
+  /// the caller must keep its working API-key session rather than end up with no session at all.
+  ///
+  /// The check is reliable, because Keychain items are `accessibleAfterFirstUnlock`: once
+  /// readable, they stay accessible until the device reboots.
+  fileprivate func signOutAPIKeySessionForJWTSignIn() async throws {
+    guard case .apiKey? = Current.startupParamsStorage.get()?.authStrategy else {
+      return
+    }
+
+    _ = try await jwtAuth.sessionSnapshot(notifyInvalidation: false)
+
+    try await signOutSession()
+  }
+
   private func signOutSession(requireCredentialDeletion: Bool = true) async throws {
     VitalLogger.core.info("begin", source: "SignOut")
     defer {
@@ -881,6 +927,14 @@ public enum AuthenticateRequest {
       } else {
         throw error
       }
+    }
+
+    // Record the sign-out before child cleanup. A child SDK that misses it (e.g., not yet
+    // initialized, or interrupted) catches up when it next binds to the Core SDK.
+    do {
+      try Current.signOutEpochStorage.set(UUID())
+    } catch let error {
+      VitalLogger.core.error("failed to record sign-out epoch: \(error)", source: "SignOut")
     }
 
     // Keep startup metadata until cleanup finishes so an interrupted reset can resume on launch.

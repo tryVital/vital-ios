@@ -14,6 +14,7 @@ final class VitalJWTSessionTests: XCTestCase {
   private var previousSecureStorage: VitalSecureStorage!
   private var previousStartupStorage: SDKStartupParamsStorage!
   private var previousLegacyJWTGistStorage: LegacyJWTGistStorage!
+  private var previousSignOutEpochStorage: SignOutEpochStorage!
   private var previousClient: VitalClient!
   private var session: URLSession!
   private var auth: VitalJWTAuth!
@@ -24,6 +25,7 @@ final class VitalJWTSessionTests: XCTestCase {
     previousSecureStorage = Current.secureStorage
     previousStartupStorage = Current.startupParamsStorage
     previousLegacyJWTGistStorage = Current.legacyJWTGistStorage
+    previousSignOutEpochStorage = Current.signOutEpochStorage
     previousClient = VitalClient.sharedNoAutoConfig
     state = SessionTestState()
     let state = self.state!
@@ -54,6 +56,9 @@ final class VitalJWTSessionTests: XCTestCase {
     Current.legacyJWTGistStorage = LegacyJWTGistStorage()
     Current.legacyJWTGistStorage.get = { state.lock.withLock { state.legacyGist } }
     Current.legacyJWTGistStorage.set = { value in state.lock.withLock { state.legacyGist = value } }
+    Current.signOutEpochStorage = SignOutEpochStorage()
+    Current.signOutEpochStorage.get = { state.lock.withLock { state.signOutEpoch } }
+    Current.signOutEpochStorage.set = { value in state.lock.withLock { state.signOutEpoch = value } }
     let configuration = URLSessionConfiguration.ephemeral
     configuration.protocolClasses = [SessionTestURLProtocol.self]
     session = URLSession(configuration: configuration)
@@ -82,6 +87,7 @@ final class VitalJWTSessionTests: XCTestCase {
     Current.secureStorage = previousSecureStorage
     Current.startupParamsStorage = previousStartupStorage
     Current.legacyJWTGistStorage = previousLegacyJWTGistStorage
+    Current.signOutEpochStorage = previousSignOutEpochStorage
   }
 
   func testMissingRecordSameExternalUserSignsOutAndExchangesAgain() async throws {
@@ -414,6 +420,73 @@ final class VitalJWTSessionTests: XCTestCase {
     XCTAssertEqual(outcomes.lock.withLock { outcomes.value }, 2)
   }
 
+  func testSignOutRecordsNewEpochBeforeSignOutTasks() async throws {
+    try seedRecord()
+    let previousEpoch = UUID()
+    state.signOutEpoch = previousEpoch
+    let state = self.state!
+    let epochsSeenByTasks = SessionTestEpochs()
+    client.registerSignoutTask {
+      epochsSeenByTasks.append(VitalClient.signOutEpoch)
+    } completion: {}
+
+    await client.signOut()
+
+    let newEpoch = try XCTUnwrap(state.lock.withLock { state.signOutEpoch })
+    XCTAssertNotEqual(newEpoch, previousEpoch)
+    XCTAssertEqual(epochsSeenByTasks.values, [newEpoch])
+  }
+
+  func testLockedKeychainKeepsAPIKeySessionWhenIdentifyingWithJWT() async throws {
+    let apiKeyParams = SDKStartupParams(userId: UUID(), authStrategy: .apiKey("test-key", sdkEnvironment))
+    state.params = apiKeyParams
+    client.setConfiguration(strategy: .apiKey("test-key", sdkEnvironment), configuration: .init(), apiVersion: "v2")
+    state.locked = true
+
+    do {
+      try await identify()
+      XCTFail("Expected inaccessible keychain error")
+    } catch {
+      XCTAssertEqual(error as? VitalJWTAuthError, .keychainInaccessible)
+    }
+
+    XCTAssertEqual(state.cleanupCount, 0)
+    XCTAssertEqual(state.params?.userId, apiKeyParams.userId)
+    XCTAssertEqual(state.params?.authStrategy, .apiKey("test-key", sdkEnvironment))
+    XCTAssertEqual(client.configuration.value?.authStrategy, .apiKey("test-key", sdkEnvironment))
+  }
+
+  func testLockedKeychainKeepsAPIKeySessionOnDeprecatedSignIn() async throws {
+    let apiKeyParams = SDKStartupParams(userId: UUID(), authStrategy: .apiKey("test-key", sdkEnvironment))
+    state.params = apiKeyParams
+    client.setConfiguration(strategy: .apiKey("test-key", sdkEnvironment), configuration: .init(), apiVersion: "v2")
+    state.locked = true
+
+    do {
+      try await VitalClient.signIn(withRawToken: try rawSignInToken())
+      XCTFail("Expected inaccessible keychain error")
+    } catch {
+      XCTAssertEqual(error as? VitalJWTAuthError, .keychainInaccessible)
+    }
+
+    XCTAssertEqual(state.cleanupCount, 0)
+    XCTAssertEqual(state.params?.userId, apiKeyParams.userId)
+    XCTAssertEqual(client.configuration.value?.authStrategy, .apiKey("test-key", sdkEnvironment))
+  }
+
+  func testDeprecatedSignInOverAPIKeySessionSignsOutFirst() async throws {
+    state.params = SDKStartupParams(userId: UUID(), authStrategy: .apiKey("test-key", sdkEnvironment))
+    client.setConfiguration(strategy: .apiKey("test-key", sdkEnvironment), configuration: .init(), apiVersion: "v2")
+
+    try await VitalClient.signIn(withRawToken: try rawSignInToken())
+
+    // The API-key user's state is cleaned up before switching to the JWT user.
+    XCTAssertEqual(state.cleanupCount, 1)
+    XCTAssertEqual(state.params?.userId, sdkUserID)
+    XCTAssertEqual(state.params?.authStrategy, .jwt(sdkEnvironment))
+    XCTAssertTrue(VitalClient.status.contains(.signedIn))
+  }
+
   func testInFlightWorkDuringSignOutFailsExpectedlyWithoutInvalidation() async throws {
     try seedRecord()
     let invalidations = SessionTestEventCount()
@@ -720,6 +793,7 @@ private final class SessionTestState: @unchecked Sendable {
   var records: [String: Data] = [:]
   var params: SDKStartupParams?
   var legacyGist: LegacyJWTAuthRecordGist?
+  var signOutEpoch: UUID?
   var locked = false
   var rejectWrites = false
   var rejectDeletes = false
@@ -727,6 +801,19 @@ private final class SessionTestState: @unchecked Sendable {
   var deleteCount = 0
   var authenticateCount = 0
   var refreshTokens: [String?] = []
+}
+
+private final class SessionTestEpochs: @unchecked Sendable {
+  private let lock = NSLock()
+  private var _values: [UUID?] = []
+
+  var values: [UUID?] {
+    lock.withLock { _values }
+  }
+
+  func append(_ epoch: UUID?) {
+    lock.withLock { _values.append(epoch) }
+  }
 }
 
 private final class SessionTestEventCount: @unchecked Sendable {

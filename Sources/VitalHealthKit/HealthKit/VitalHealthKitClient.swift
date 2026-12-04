@@ -139,11 +139,19 @@ public enum PermissionOutcome: Equatable, Sendable {
   }
 
   private static func bind(_ client: VitalHealthKitClient, core: VitalClient) {
+    let signOutCatchUp = SignOutCatchUp(storage: client.storage)
+
+    // Clean up for any sign-out that happened before this point, before sync can start.
+    signOutCatchUp.catchUp(coreEpoch: VitalClient.signOutEpoch)
+
     core.registerSignoutTask {
       // NOTE: The connection should not be automatically disconnected upon signout.
       // If we are supporting this behaviour, it must be an opt-in.
 
       await client.resetAutoSync()
+
+      // The Core SDK records the new epoch before running sign-out tasks.
+      signOutCatchUp.markCleanedUp(coreEpoch: VitalClient.signOutEpoch)
 
     } completion: {
       client._connectionStatusDidChange.send(())
