@@ -125,6 +125,12 @@ public struct UserSDKHealthKitParams: Codable {
 }
 
 @_spi(VitalSDKInternals)
+public enum BackgroundSyncFrequency: String, Codable, Sendable {
+  case hourly
+  case daily
+}
+
+@_spi(VitalSDKInternals)
 public struct UserSDKSyncStateResponse: Decodable {
   public let status: Status
   public let ingestionStart: Date?
@@ -135,6 +141,17 @@ public struct UserSDKSyncStateResponse: Decodable {
   public var pullPreferences: TeamDataPullPreferences? = nil
   public var reportingInterval: Double?
   public var healthKitParams: UserSDKHealthKitParams? = nil
+  private let backgroundSyncFrequencyValue: String?
+
+  public var backgroundSyncFrequency: BackgroundSyncFrequency? {
+    backgroundSyncFrequencyValue.flatMap(BackgroundSyncFrequency.init(rawValue:))
+  }
+
+  private enum CodingKeys: String, CodingKey {
+    case status, ingestionStart, requestStartDate, requestEndDate, perDeviceActivityTs
+    case expiresIn, pullPreferences, reportingInterval, healthKitParams
+    case backgroundSyncFrequencyValue = "backgroundSyncFrequency"
+  }
 }
 
 public enum Stage: String, Encodable {
