@@ -80,6 +80,18 @@ class VitalHealthKitStorage: AnchorStorage {
     clearHistoricalCursors(for: resource)
   }
 
+  func historicalPull(for backfillType: BackfillType) -> HistoricalPull? {
+    guard let data = storage.read("history-pull/\(backfillType.rawValue)") else {
+      return nil
+    }
+
+    return try? JSONDecoder().decode(HistoricalPull.self, from: data)
+  }
+
+  func setHistoricalPull(_ pull: HistoricalPull, for backfillType: BackfillType) throws {
+    storage.store(try JSONEncoder().encode(pull), "history-pull/\(backfillType.rawValue)")
+  }
+
   func clearHistoricalCursors(for resource: RemappedVitalResource) {
     let prefix = "history/\(resource.wrapped.backfillType.rawValue)/"
     for key in storage.dump().keys where key.hasPrefix(prefix) { storage.remove(key) }

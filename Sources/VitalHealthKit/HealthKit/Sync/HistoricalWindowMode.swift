@@ -21,23 +21,9 @@ struct HistoricalWindowMode: SyncMode {
 
   func plan(_ resource: RemappedVitalResource, syncID: SyncProgress.SyncID) async throws -> SyncPlan? {
     // A reset or sign-out may have replaced this backfill since the scheduler read it.
-    var window = try currentWindow(for: resource)
+    _ = try currentWindow(for: resource)
     let state = try await client.getLocalSyncState(syncID: syncID)
-
-    // Without a pull ID the backend is not tracking this backfill yet,
-    // e.g. the connection was paused when we last registered. Try again.
-    if window.pullID == nil {
-      let pullResource = HistoricalBackfill.pullResource(for: resource.wrapped)
-      let pullID = try await client.beginHistoricalStage(
-        pullResource.backfillType,
-        query: backfill.historyStart ..< backfill.historyEnd
-      )
-      window = try currentWindow(for: resource)
-      window.pullID = pullID
-      try client.storage.setHistoricalBackfill(window, for: resource)
-    }
-
-    let pullID = window.pullID
+    let pullID = try await registeredPullID(for: resource)
 
     let upload = UploadPolicy(
       stage: .historical(start: backfill.historyStart, end: backfill.historyEnd),
@@ -67,6 +53,49 @@ struct HistoricalWindowMode: SyncMode {
     )
   }
 
+  /// Returns the shared pull's ID, registering the pull first if the backend is not tracking it yet,
+  /// e.g. the connection was paused at the last registration.
+  private func registeredPullID(for resource: RemappedVitalResource) async throws -> UUID? {
+    let storage = client.storage
+    let backfillType = HistoricalBackfill.pullResource(for: resource.wrapped).backfillType
+    var pull = currentPull(backfillType)
+    guard
+      pull.pullID == nil,
+      !pull.done
+    else {
+      return pull.pullID
+    }
+
+    pull.pullID = try await client.beginHistoricalStage(
+      backfillType,
+      query: backfill.historyStart ..< backfill.historyEnd
+    )
+    _ = try currentWindow(for: resource)
+    try storage.setHistoricalPull(pull, for: backfillType)
+    return pull.pullID
+  }
+
+  /// The stored pull for this backfill's range. A new range starts a new pull.
+  private func currentPull(_ backfillType: BackfillType) -> HistoricalPull {
+    if
+      let pull = client.storage.historicalPull(for: backfillType),
+      pull.historyStart == backfill.historyStart,
+      pull.historyEnd == backfill.historyEnd
+    {
+      return pull
+    }
+
+    return HistoricalPull(historyStart: backfill.historyStart, historyEnd: backfill.historyEnd)
+  }
+
+  /// Forgets the pull ID after the backend reported it superseded, so the next window registers again.
+  func forgetPullID(for resource: RemappedVitalResource) throws {
+    let backfillType = HistoricalBackfill.pullResource(for: resource.wrapped).backfillType
+    var pull = currentPull(backfillType)
+    pull.pullID = nil
+    try client.storage.setHistoricalPull(pull, for: backfillType)
+  }
+
   // Empty aggregate queries still need an upload to mark historical progress.
   private func emptyPayload(for resource: VitalResource, workoutStream: Bool) -> ProcessedResourceData? {
     switch resource {
@@ -94,6 +123,15 @@ struct HistoricalWindowMode: SyncMode {
 
     if window.completed {
       storage.markHistoricalStageDone(for: resource)
+    }
+
+    // Only the resource that reports progress sends the final upload, so it closes the pull.
+    // A window skipped after repeated failures also closes it, so nothing registers it again.
+    if window.completed && reportsProgress {
+      let backfillType = HistoricalBackfill.pullResource(for: resource.wrapped).backfillType
+      var pull = currentPull(backfillType)
+      pull.done = true
+      try storage.setHistoricalPull(pull, for: backfillType)
     }
 
     return window.completed

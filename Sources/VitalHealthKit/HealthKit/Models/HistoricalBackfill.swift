@@ -13,8 +13,6 @@ struct HistoricalBackfill: Codable {
   var windowEnd: Date
   var completed = false
   var failedAttempts = 0
-  /// The backend pull this backfill reports to. `nil` until the backend tracks it.
-  var pullID: UUID? = nil
 
   var calendar: Calendar {
     var calendar = Calendar(identifier: .gregorian)
@@ -79,8 +77,19 @@ struct HistoricalBackfill: Codable {
     )
   }
 
-  /// Workout streams upload to the workouts endpoint, so they report to the workouts pull
-  /// and must register it with the same range.
+  /// The resource whose backend pull this resource's history reports to.
+  ///
+  /// Workout streams upload to the workouts endpoint (`/summary/workouts`), so `.workout` and
+  /// `.workoutStream` share one `workouts` pull: the same history range, one `HistoricalPull`
+  /// record, and one pull ID.
+  ///
+  /// When streams are enabled, the `.workout` resource does not report progress. The
+  /// `.workoutStream` resource closes out the pull: it sends `prioritized_window.done` on the
+  /// last upload of its recent window and `is_final_chunk` on the last upload of its oldest
+  /// window. Its windows always upload, even with an empty worklist, so these markers are
+  /// never skipped. Within a window, workouts run before streams (by `VitalResource.priority`),
+  /// so the stream window drains the workouts that window enqueued. See
+  /// `HistoricalBackfillCoordinator.syncHistoricalWindows`.
   static func pullResource(for resource: VitalResource) -> VitalResource {
     switch resource {
     case .workoutStream:
@@ -136,6 +145,17 @@ extension HistoricalBackfill {
     windowEnd = try container.decode(Date.self, forKey: .windowEnd)
     completed = try container.decode(Bool.self, forKey: .completed)
     failedAttempts = try container.decodeIfPresent(Int.self, forKey: .failedAttempts) ?? 0
-    pullID = try container.decodeIfPresent(UUID.self, forKey: .pullID)
   }
+}
+
+/// The backend's tracking of one historical pull, shared by every resource that reports to it.
+/// See `HistoricalBackfill.pullResource(for:)`.
+struct HistoricalPull: Codable, Equatable {
+  let historyStart: Date
+  let historyEnd: Date
+  /// `nil` until the backend tracks the pull, or after it reported the pull superseded.
+  var pullID: UUID?
+  /// The final upload was sent. Registering again after that would make the backend reset a
+  /// completed pull into one that nothing closes, so a done pull never registers again.
+  var done = false
 }

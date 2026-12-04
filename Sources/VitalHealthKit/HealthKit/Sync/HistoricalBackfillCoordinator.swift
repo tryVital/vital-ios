@@ -285,6 +285,7 @@ final class HistoricalBackfillCoordinator {
         return failed.isEmpty
       }
 
+      // Enabled streams close out the shared workouts pull. See `HistoricalBackfill.pullResource(for:)`.
       let waitsForStreams = resource.wrapped == .workout
         && state.params.workoutStream
         && resources.contains(VitalHealthKitStore.remapResource(.workoutStream))
@@ -310,10 +311,9 @@ final class HistoricalBackfillCoordinator {
       }
 
       // The backend no longer tracks our pull. This is transient:
-      // clear the registration so the next attempt registers a new pull.
+      // forget the shared pull ID so the next window registers again.
       if requiresHistoricalRegistration(error) {
-        window.pullID = nil
-        try storage.setHistoricalBackfill(window, for: resource)
+        try mode.forgetPullID(for: resource)
         continue
       }
 

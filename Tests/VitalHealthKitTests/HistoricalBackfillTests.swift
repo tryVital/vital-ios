@@ -151,7 +151,6 @@ final class HistoricalBackfillTests: XCTestCase {
     let decoded = try JSONDecoder().decode(HistoricalBackfill.self, from: data)
     XCTAssertEqual(decoded.generation, window.generation)
     XCTAssertEqual(decoded.failedAttempts, 0)
-    XCTAssertNil(decoded.pullID)
   }
 
   func testWindowCheckpointsAreSeparateFromDailyAndNextWindowAfterRestart() throws {
@@ -263,7 +262,7 @@ final class HistoricalBackfillTests: XCTestCase {
     XCTAssertEqual(uploads.filter { $0.0 }.count, 2)
     for resource in [VitalResource.body, .vitals(.heartRate)] {
       let saved = try XCTUnwrap(storage.historicalBackfill(for: VitalHealthKitStore.remapResource(resource)))
-      XCTAssertEqual(saved.pullID, pullIDs[resource.backfillType])
+      XCTAssertEqual(storage.historicalPull(for: resource.backfillType)?.pullID, pullIDs[resource.backfillType])
       XCTAssertGreaterThan(windows.filter { $0.0 == resource }.count, 1)
       let resourceRegistrations = registrations.filter { $0.backfillType == resource.backfillType }
       XCTAssertEqual(resourceRegistrations.count, 1)
@@ -344,7 +343,7 @@ final class HistoricalBackfillTests: XCTestCase {
     let resource = VitalHealthKitStore.remapResource(.body)
     let saved = try XCTUnwrap(storage.historicalBackfill(for: resource))
     XCTAssertEqual(saved.windowEnd, saved.historyEnd)
-    XCTAssertEqual(saved.pullID, registeredID)
+    XCTAssertEqual(storage.historicalPull(for: .body)?.pullID, registeredID)
     XCTAssertFalse(storage.historicalStageDone(for: resource))
     fail = false
     let retried = try await client.history.syncHistoricalWindows([])
@@ -386,9 +385,9 @@ final class HistoricalBackfillTests: XCTestCase {
     XCTAssertTrue(retried)
     XCTAssertEqual(uploads.filter { $0.0 }.count, 1)
     XCTAssertEqual(uploads.filter { $0.1 }.count, 1)
-    XCTAssertEqual(registrations.count, 2)
-    XCTAssertTrue(registrations.allSatisfy { $0.backfillType == VitalResource.workout.backfillType })
-    XCTAssertEqual(Set(registrations.map(\.rangeStart)).count, 1)
+    // One shared pull: the second resource reuses the first one's registration.
+    XCTAssertEqual(registrations.count, 1)
+    XCTAssertEqual(registrations.first?.backfillType, VitalResource.workout.backfillType)
   }
 
   func testUntrackedPullSendsNoProgressMarkerAndRegistersAgain() async throws {
@@ -927,7 +926,7 @@ final class HistoricalBackfillTests: XCTestCase {
     XCTAssertEqual(uploads.map { $0.id }, [originalID, originalID])
     let pending = try XCTUnwrap(storage.historicalBackfill(for: resource))
     XCTAssertFalse(pending.isRecent)
-    XCTAssertNil(pending.pullID)
+    XCTAssertNil(storage.historicalPull(for: .body)?.pullID)
     XCTAssertEqual(pending.failedAttempts, 0)
     let rejectedQuery = try XCTUnwrap(queries.last)
 
@@ -944,7 +943,7 @@ final class HistoricalBackfillTests: XCTestCase {
     XCTAssertEqual(uploads.last?.final, true)
     let completed = try XCTUnwrap(storage.historicalBackfill(for: resource))
     XCTAssertEqual(completed.generation, pending.generation)
-    XCTAssertEqual(completed.pullID, replacementID)
+    XCTAssertEqual(storage.historicalPull(for: .body)?.pullID, replacementID)
     XCTAssertEqual(completed.failedAttempts, 0)
     XCTAssertTrue(storage.historicalStageDone(for: resource))
   }
@@ -986,8 +985,243 @@ final class HistoricalBackfillTests: XCTestCase {
     XCTAssertFalse(finished)
     XCTAssertEqual(registrations, 1)
     let pending = try XCTUnwrap(storage.historicalBackfill(for: resource))
-    XCTAssertEqual(pending.pullID, pullID)
+    XCTAssertEqual(storage.historicalPull(for: .body)?.pullID, pullID)
     XCTAssertEqual(pending.failedAttempts, 1)
+  }
+
+  // MARK: Shared workouts pull
+  // `.workout` and `.workoutStream` report to one `workouts` pull, and streams close it out.
+  // See `HistoricalBackfill.pullResource(for:)`.
+
+  func testEmptyWorkoutHistoryIsClosedOutByStreams() async throws {
+    let storage = VitalHealthKitStorage(storage: .debug)
+    try storage.setLocalSyncState(state())
+    let pullID = UUID()
+    var registrations: [UserSDKHistoricalStageBeginBody] = []
+    var uploads: [WorkoutPullUpload] = []
+    let client = workoutPullClient(
+      storage: storage,
+      authorized: [.workout, .workoutStream],
+      register: { body in
+        registrations.append(body)
+        return pullID
+      },
+      upload: { uploads.append($0) }
+    )
+
+    let finished = try await client.history.syncHistoricalWindows([])
+    XCTAssertTrue(finished)
+
+    let workouts = uploads.filter { !$0.isStream }
+    let streams = uploads.filter(\.isStream)
+    XCTAssertGreaterThan(workouts.count, 1)
+
+    // Every stream window uploads, even with an empty worklist.
+    XCTAssertEqual(streams.count, workouts.count)
+
+    // Workouts never close the pull while streams are enabled.
+    XCTAssertTrue(workouts.allSatisfy { $0.marker?.done != true && !$0.final })
+
+    // Streams send `done` once, and the final upload is the last one.
+    XCTAssertEqual(streams.filter { $0.marker?.done == true }.count, 1)
+    XCTAssertEqual(streams.filter(\.final).count, 1)
+    XCTAssertEqual(uploads.last?.isStream, true)
+    XCTAssertEqual(uploads.last?.final, true)
+
+    // One registration, one ID on every upload, and the pull is closed.
+    XCTAssertEqual(registrations.count, 1)
+    XCTAssertEqual(registrations.first?.backfillType, .workouts)
+    XCTAssertTrue(uploads.allSatisfy { $0.pullID == pullID })
+    XCTAssertEqual(storage.historicalPull(for: .workouts)?.done, true)
+    XCTAssertTrue(storage.historicalStageDone(for: VitalHealthKitStore.remapResource(.workout)))
+    XCTAssertTrue(storage.historicalStageDone(for: VitalHealthKitStore.remapResource(.workoutStream)))
+  }
+
+  func testStreamWindowsNeverRunBeforeTheirWorkoutWindow() async throws {
+    let storage = VitalHealthKitStorage(storage: .debug)
+    try storage.setLocalSyncState(state())
+    var reads: [(resource: VitalResource, windowEnd: Date)] = []
+    let client = workoutPullClient(
+      storage: storage,
+      authorized: [.workout, .workoutStream],
+      read: { resource, query in reads.append((resource, query.upperBound)) }
+    )
+
+    let finished = try await client.history.syncHistoricalWindows([])
+    XCTAssertTrue(finished)
+
+    let streamReads = reads.enumerated().filter { $0.element.resource == .workoutStream }
+    XCTAssertGreaterThan(streamReads.count, 1)
+    for (index, read) in streamReads {
+      // The workouts of a window are enqueued before that window's streams drain them.
+      let workoutIndex = reads.firstIndex { $0.resource == .workout && $0.windowEnd == read.windowEnd }
+      XCTAssertNotNil(workoutIndex)
+      XCTAssertLessThan(workoutIndex ?? .max, index)
+    }
+  }
+
+  func testFailedWorkoutWindowHoldsBackItsStreams() async throws {
+    let storage = VitalHealthKitStorage(storage: .debug)
+    try storage.setLocalSyncState(state())
+    var failWorkouts = true
+    var reads: [VitalResource] = []
+    var uploads: [WorkoutPullUpload] = []
+    let client = workoutPullClient(
+      storage: storage,
+      authorized: [.workout, .workoutStream],
+      read: { resource, _ in
+        reads.append(resource)
+        if resource == .workout && failWorkouts {
+          throw URLError(.networkConnectionLost)
+        }
+      },
+      upload: { uploads.append($0) }
+    )
+
+    let blocked = try await client.history.syncHistoricalWindows([])
+    XCTAssertFalse(blocked)
+    XCTAssertEqual(reads, [.workout])
+    XCTAssertTrue(uploads.isEmpty)
+
+    failWorkouts = false
+    let finished = try await client.history.syncHistoricalWindows([])
+    XCTAssertTrue(finished)
+    XCTAssertEqual(reads.dropFirst().first, .workout)
+    XCTAssertEqual(uploads.filter(\.final).count, 1)
+    XCTAssertEqual(uploads.last?.isStream, true)
+  }
+
+  func testDonePullIsNeverRegisteredAgain() async throws {
+    let local = state()
+    let storage = VitalHealthKitStorage(storage: .debug)
+    try storage.setLocalSyncState(local)
+
+    // e.g. the connection was paused until the streams had sent the final upload.
+    let range = try XCTUnwrap(HistoricalBackfill.make(state: local, resource: .workout, permissions: []))
+    let closed = HistoricalPull(historyStart: range.historyStart, historyEnd: range.historyEnd, pullID: nil, done: true)
+    try storage.setHistoricalPull(closed, for: .workouts)
+
+    var registrations = 0
+    var uploads: [WorkoutPullUpload] = []
+    let client = workoutPullClient(
+      storage: storage,
+      authorized: [.workout],
+      register: { _ in
+        registrations += 1
+        return UUID()
+      },
+      upload: { uploads.append($0) }
+    )
+
+    let finished = try await client.history.syncHistoricalWindows([])
+    XCTAssertTrue(finished)
+
+    // A registration now would reset the completed pull into one that nothing closes.
+    XCTAssertEqual(registrations, 0)
+    XCTAssertFalse(uploads.isEmpty)
+    XCTAssertTrue(uploads.allSatisfy { $0.pullID == nil && $0.marker == nil })
+    XCTAssertEqual(storage.historicalPull(for: .workouts), closed)
+  }
+
+  func testSupersededPullIsReplacedForBothWorkoutsAndStreams() async throws {
+    let storage = VitalHealthKitStorage(storage: .debug)
+    try storage.setLocalSyncState(state())
+    let originalID = UUID()
+    let replacementID = UUID()
+    var registrations = 0
+    var rejected = false
+    var uploads: [WorkoutPullUpload] = []
+    let client = workoutPullClient(
+      storage: storage,
+      authorized: [.workout, .workoutStream],
+      register: { _ in
+        registrations += 1
+        return registrations == 1 ? originalID : replacementID
+      },
+      upload: { upload in
+        uploads.append(upload)
+        if !rejected {
+          rejected = true
+          throw historicalConflict("historical_pull_superseded")
+        }
+      }
+    )
+
+    let firstPass = try await client.history.syncHistoricalWindows([])
+    XCTAssertFalse(firstPass)
+    XCTAssertNil(storage.historicalPull(for: .workouts)?.pullID)
+
+    uploads.removeAll()
+    let secondPass = try await client.history.syncHistoricalWindows([])
+    XCTAssertTrue(secondPass)
+    XCTAssertEqual(registrations, 2)
+    XCTAssertTrue(uploads.contains { $0.isStream })
+    XCTAssertTrue(uploads.allSatisfy { $0.pullID == replacementID })
+    XCTAssertEqual(storage.historicalPull(for: .workouts)?.pullID, replacementID)
+    XCTAssertEqual(storage.historicalPull(for: .workouts)?.done, true)
+  }
+
+  func testWorkoutsCloseOutTheirOwnPullWithoutStreams() async throws {
+    let storage = VitalHealthKitStorage(storage: .debug)
+    try storage.setLocalSyncState(state())
+    var uploads: [WorkoutPullUpload] = []
+    let client = workoutPullClient(
+      storage: storage,
+      authorized: [.workout],
+      upload: { uploads.append($0) }
+    )
+
+    let finished = try await client.history.syncHistoricalWindows([])
+    XCTAssertTrue(finished)
+    XCTAssertFalse(uploads.contains { $0.isStream })
+    XCTAssertEqual(uploads.filter { $0.marker?.done == true }.count, 1)
+    XCTAssertEqual(uploads.filter(\.final).count, 1)
+    XCTAssertEqual(uploads.last?.final, true)
+    XCTAssertEqual(storage.historicalPull(for: .workouts)?.done, true)
+  }
+
+  /// A client whose workouts and workout streams read nothing, like an empty HealthKit store.
+  private func workoutPullClient(
+    storage: VitalHealthKitStorage,
+    authorized: [VitalResource],
+    read: @escaping (VitalResource, Range<Date>) throws -> Void = { _, _ in },
+    register: @escaping (UserSDKHistoricalStageBeginBody) -> UUID? = { _ in UUID() },
+    upload: @escaping (WorkoutPullUpload) throws -> Void = { _ in }
+  ) -> VitalHealthKitClient {
+    var store = VitalHealthKitStore.debug
+    store.authorizationState = { _ in
+      (Dictionary(uniqueKeysWithValues: authorized.map { ($0, true) }), [:], [])
+    }
+    store.readResource = { resource, instruction, _, _ in
+      try read(resource.wrapped, instruction.query)
+      if resource.wrapped == .workout {
+        return (.summary(.workout(WorkoutPatch(workouts: []))), [])
+      }
+
+      return (nil, [])
+    }
+
+    var backend = VitalClientProtocol.debug
+    backend.sdkStartHistoricalStage = { body in
+      register(body)
+    }
+    backend.post = { data, _, _, _, final, prioritizedWindow, pullID in
+      var isStream = false
+      if case .summary(.workoutStream) = data {
+        isStream = true
+      }
+
+      try upload(
+        WorkoutPullUpload(isStream: isStream, final: final, marker: prioritizedWindow, pullID: pullID)
+      )
+    }
+
+    return VitalHealthKitClient(
+      configuration: .init(value: .init()),
+      store: store,
+      storage: storage,
+      vitalClient: backend
+    )
   }
 
   func testFailingResourceDoesNotBlockOtherHistoryAndRetriesNextSync() async throws {
@@ -1404,4 +1638,11 @@ private func historicalConflict(_ errorType: String?) -> NetworkError {
   body["error_type"] = errorType
   let payload = try! JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
   return NetworkError(url: nil, headers: [:], statusCode: 409, payload: payload)
+}
+
+private struct WorkoutPullUpload {
+  let isStream: Bool
+  let final: Bool
+  let marker: SDKPrioritizedWindow?
+  let pullID: UUID?
 }
