@@ -82,6 +82,36 @@ final class DeferredDefaultsCleanTests: XCTestCase {
     XCTAssertTrue(userDefaults.bool(forKey: "new-user-state"))
   }
 
+  func testEveryStorageAccessRepeatsPendingClean() {
+    let storage = { (clean: DeferredDefaultsClean) in
+      VitalBackStorage.userDefaults(self.userDefaults, suiteName: self.suiteName, deferredClean: clean)
+    }
+    let accesses: [(String, (VitalBackStorage) -> Void)] = [
+      ("isConnectedSourceStored", { _ = $0.isConnectedSourceStored("user", .appleHealthKit) }),
+      ("storeConnectedSource", { $0.storeConnectedSource("user", .appleHealthKit) }),
+      ("flagResource", { $0.flagResource(.activity) }),
+      ("isResourceFlagged", { _ = $0.isResourceFlagged(.activity) }),
+      ("store", { $0.store(Data(), "key") }),
+      ("read", { _ = $0.read("key") }),
+      ("storeDouble", { $0.storeDouble(1, "key") }),
+      ("readDouble", { _ = $0.readDouble("key") }),
+      ("storeDate", { $0.storeDate(Date(), "key") }),
+      ("readDate", { _ = $0.readDate("key") }),
+      ("remove", { $0.remove("key") }),
+      ("dump", { _ = $0.dump() }),
+    ]
+
+    for (name, access) in accesses {
+      let gistStorage = VitalGistStorage(directoryURL: gistDirectory.appendingPathComponent(name))
+      try? gistStorage.set(true, for: PendingDefaultsCleanGistKey.self)
+      userDefaults.set(true, forKey: "previous-user-state")
+
+      access(storage(makeClean(gistStorage: gistStorage)))
+
+      XCTAssertFalse(userDefaults.bool(forKey: "previous-user-state"), "\(name) must repeat the pending clean")
+    }
+  }
+
   private func makeClean(gistStorage: VitalGistStorage) -> DeferredDefaultsClean {
     let flag = protectedDataAvailable
     return DeferredDefaultsClean(

@@ -21,29 +21,37 @@ public enum VitalProtectedData {
       return true
     }
 
-    let available = probe()
+    let result = probe()
 
-    if available {
+    if result == .available {
       lock.withLock { knownAvailable = true }
     }
 
-    return available
+    return result != .unavailable
   }
 
-  private static func probe() -> Bool {
+  private enum ProbeResult {
+    case available
+    case unavailable
+    /// The probe failed for a reason other than data protection. Assumed available, but
+    /// not cached, so the probe runs again.
+    case unknown
+  }
+
+  private static func probe() -> ProbeResult {
     let url = VitalGistStorage.defaultDirectoryURL
       .appendingPathComponent("protected_data_probe", isDirectory: false)
 
     do {
       _ = try Data(contentsOf: url)
-      return true
+      return .available
 
     } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
       // Not created yet. Create it below.
 
     } catch let error {
       VitalLogger.core.info("inaccessible: \(error)", source: "ProtectedData")
-      return false
+      return .unavailable
     }
 
     do {
@@ -54,11 +62,16 @@ public enum VitalProtectedData {
 
       // Creating a file of this protection class fails before first unlock.
       try Data().write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
-      return true
+      return .available
+
+    } catch let error as CocoaError where error.code == .fileWriteOutOfSpace {
+      // Not a data protection failure. Treating it as one would block sync and sign-in.
+      VitalLogger.core.error("probe not created: \(error)", source: "ProtectedData")
+      return .unknown
 
     } catch let error {
       VitalLogger.core.info("inaccessible: \(error)", source: "ProtectedData")
-      return false
+      return .unavailable
     }
   }
 }

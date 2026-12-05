@@ -265,7 +265,10 @@ public enum AuthenticateRequest {
   /// | None | User A | Sign In user A |
   ///
   /// Your `authenticate` closure can throw CancellationError to abort the identify operation.
-  /// It should only fetch and return credentials. Calling `signOut()` from it is supported.
+  /// It should only fetch and return credentials. Calling `signOut()` from it is supported, either
+  /// awaited directly, or from a `Task` created in it. A sign-out started any other way, e.g.,
+  /// from `Task.detached` or a callback on another queue, waits for identification to finish, so
+  /// the closure must not await it.
   /// Do not invoke or await `signIn` or `identifyExternalUser` from it: session operations are
   /// serialized, so awaiting a nested sign-in or identification would deadlock.
   ///
@@ -351,7 +354,9 @@ public enum AuthenticateRequest {
       throw VitalJWTAuthError.keychainInaccessible
     }
 
-    let request = try await authenticate(externalUserId)
+    let request = try await Self.withNestedSignOuts {
+      try await authenticate(externalUserId)
+    }
     // Authentication can suspend long enough for an outstanding refresh to invalidate the session.
     try await client.reconcileJWTSession()
     let authStrategy: ConfigurationStrategy
@@ -895,14 +900,16 @@ public enum AuthenticateRequest {
 
   public func signOut() async {
     // Explicit sign-out must finish even when its caller has been cancelled.
-    // `Task.init` inherits task-local values, so a sign-out from inside a session operation
-    // (e.g., the `identifyExternalUser` authenticate closure) is still recognized as nested.
+    // `Task.init` inherits task-local values, so a sign-out from inside the `identifyExternalUser`
+    // authenticate closure is still recognized as nested.
     await Task {
       do {
         // The user asked to sign out: a Keychain record that cannot be deleted right now must not
         // keep them signed in. It is left disowned, and discarded by migration once readable.
-        if Self.isHoldingSessionGate {
-          // Nested in a session operation that holds the gate. Acquiring it again would deadlock.
+        if let scope = Self.nestedSignOutScope, try await scope.enter() {
+          // Identification holds the gate, and waits for this sign-out before it continues.
+          // Acquiring the gate here would deadlock.
+          defer { scope.exit() }
           try await signOutSession(requireCredentialDeletion: false)
         } else {
           try await Self.withSessionGate {
@@ -915,44 +922,114 @@ public enum AuthenticateRequest {
     }.value
   }
 
-  /// Marks the session gate as held by the current task tree.
-  private final class SessionGateHold: @unchecked Sendable {
+  /// Sign-outs started while the `identifyExternalUser` authenticate closure runs.
+  ///
+  /// Identification holds the session gate throughout, so these sign-outs cannot acquire it.
+  /// Instead, they run while the scope is open, one at a time. When the closure returns,
+  /// identification closes the scope, and waits for them before it continues. A sign-out started
+  /// after that, e.g., by a task spawned in the closure but not awaited, acquires the gate normally.
+  private final class NestedSignOutScope: @unchecked Sendable {
     private let lock = NSLock()
-    private var held = true
+    private let serializer = ParkingLot()
+    private var isOpen = true
+    private var running = 0
+    private var closeWaiter: CheckedContinuation<Void, Never>?
 
-    var isHeld: Bool {
-      lock.withLock { held }
+    /// - returns: `false` if the scope has been closed. The caller must acquire the gate instead.
+    func enter() async throws -> Bool {
+      let entered = lock.withLock { () -> Bool in
+        guard isOpen else {
+          return false
+        }
+
+        running += 1
+        return true
+      }
+
+      guard entered else {
+        return false
+      }
+
+      do {
+        try await serializer.semaphore.acquire()
+      } catch let error {
+        finish()
+        throw error
+      }
+
+      return true
     }
 
-    func release() {
-      lock.withLock { held = false }
+    func exit() {
+      serializer.semaphore.release()
+      finish()
+    }
+
+    /// Stops admitting sign-outs, and waits for the admitted ones.
+    func close() async {
+      await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+        let mustWait = lock.withLock { () -> Bool in
+          isOpen = false
+
+          guard running > 0 else {
+            return false
+          }
+
+          closeWaiter = continuation
+          return true
+        }
+
+        if !mustWait {
+          continuation.resume()
+        }
+      }
+    }
+
+    private func finish() {
+      let waiter = lock.withLock { () -> CheckedContinuation<Void, Never>? in
+        running -= 1
+
+        guard running == 0 else {
+          return nil
+        }
+
+        let waiter = closeWaiter
+        closeWaiter = nil
+        return waiter
+      }
+
+      waiter?.resume()
     }
   }
 
-  @TaskLocal private static var sessionGateHold: SessionGateHold?
+  @TaskLocal private static var nestedSignOutScope: NestedSignOutScope?
 
-  /// Whether the current task runs inside a session operation that still holds the gate.
-  ///
-  /// A task spawned inside the operation inherits the hold, but outlives it if not awaited.
-  /// Such a task must acquire the gate normally once the operation has released it.
-  private static var isHoldingSessionGate: Bool {
-    sessionGateHold?.isHeld == true
+  /// Runs the app's authenticate closure, admitting `signOut()` calls made from it.
+  private static func withNestedSignOuts<T>(_ body: () async throws -> T) async throws -> T {
+    let scope = NestedSignOutScope()
+
+    let result: Result<T, any Swift.Error>
+
+    do {
+      let value = try await $nestedSignOutScope.withValue(scope) {
+        try await body()
+      }
+      result = .success(value)
+    } catch let error {
+      result = .failure(error)
+    }
+
+    await scope.close()
+
+    return try result.get()
   }
 
   /// Serializes session operations: identification, sign-in, sign-out and JWT reconciliation.
   private static func withSessionGate<T>(_ body: () async throws -> T) async throws -> T {
     try await sessionParkingLot.semaphore.acquire()
+    defer { sessionParkingLot.semaphore.release() }
 
-    let hold = SessionGateHold()
-
-    defer {
-      hold.release()
-      sessionParkingLot.semaphore.release()
-    }
-
-    return try await $sessionGateHold.withValue(hold) {
-      try await body()
-    }
+    return try await body()
   }
 
   /// Whether `externalUserId` is the identified JWT user, and the Keychain cannot be read.

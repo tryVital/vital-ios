@@ -23,15 +23,24 @@ public struct VitalBackStorage {
   public var dump: () -> [String: Any?]
   
   public static let live: VitalBackStorage = {
-
     let suiteName = "tryVital"
-    let userDefaults = UserDefaults(suiteName: suiteName)!
-    
+    let defaults = UserDefaults(suiteName: suiteName)!
+
+    return userDefaults(
+      defaults,
+      suiteName: suiteName,
+      deferredClean: DeferredDefaultsClean(userDefaults: defaults, suiteName: suiteName)
+    )
+  }()
+
+  /// Every access first repeats a clear that was made before first unlock, if any.
+  internal static func userDefaults(
+    _ userDefaults: UserDefaults,
+    suiteName: String,
+    deferredClean: DeferredDefaultsClean
+  ) -> VitalBackStorage {
     let defaultValue: [String: String] = [:]
     userDefaults.register(defaults: defaultValue)
-
-    // Every access first repeats a clear that was made before first unlock, if any.
-    let deferredClean = DeferredDefaultsClean(userDefaults: userDefaults, suiteName: suiteName)
     
     let generateKey: (String, Provider.Slug) -> String = { userId, provider in
       return "\(userId)-\(provider.rawValue)"
@@ -103,7 +112,7 @@ public struct VitalBackStorage {
       deferredClean.performIfNeeded()
       return userDefaults.persistentDomain(forName: suiteName) ?? [:]
     }
-  }()
+  }
 
   public static var debug: VitalBackStorage {
     

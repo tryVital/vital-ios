@@ -98,8 +98,13 @@ public enum PermissionOutcome: Equatable, Sendable {
   /// Sync state is stored in UserDefaults, which reads empty before first unlock.
   var isProtectedDataAvailable: () -> Bool = { VitalProtectedData.isAvailableAfterFirstUnlock }
   let resourcesDeferredUntilUnlock = DeferredResources()
+  let protectedDataBecameAvailable = OnceFlag()
   private let backendSyncStateParkingLot = ParkingLot()
   private let connectDisconnectParkingLot = ParkingLot()
+
+  /// `checkBackgroundUpdates` suspends between reading and replacing the observer task.
+  /// Overlapping calls would each register a set of observers.
+  private let backgroundUpdatesParkingLot = ParkingLot()
 
   let configuration: ProtectedBox<Configuration>
 
@@ -396,6 +401,9 @@ extension VitalHealthKitClient {
   private func checkBackgroundUpdates(isBackgroundEnabled: Bool) async throws {
     guard isBackgroundEnabled else { return }
 
+    try await backgroundUpdatesParkingLot.semaphore.acquire()
+    defer { backgroundUpdatesParkingLot.semaphore.release() }
+
     let state = try await authorizationState(store: self.store)
     let currentTask = self.backgroundDeliveryTask
 
@@ -587,9 +595,20 @@ extension VitalHealthKitClient {
   /// Catches up on work skipped before first unlock: observers that could not be set up because
   /// authorization was undetermined, sync state revalidation, and deferred resource syncs.
   func resumeSyncDeferredUntilUnlock() {
+    guard isProtectedDataAvailable() else {
+      return
+    }
+
+    // `connectionStatus` reads sync state, which read empty before first unlock.
+    // Publish it again once, after it becomes readable.
+    if protectedDataBecameAvailable.markOnce() {
+      _connectionStatusDidChange.send(())
+    }
+
+    // The in-memory configuration outlives sign-out, so check the Core SDK status as well.
     guard
-      isProtectedDataAvailable(),
-      self.configuration.isNil() == false
+      self.configuration.isNil() == false,
+      VitalClient.status.contains(.signedIn)
     else {
       return
     }
@@ -1030,6 +1049,9 @@ extension VitalHealthKitClient {
     await store.disableBackgroundDelivery()
 
     // Keep the cancelled scope installed until foreground-visible state is cleared.
+    // Syncs deferred until first unlock belong to the signed-out user.
+    _ = resourcesDeferredUntilUnlock.drain()
+
     await MainActor.run {
       history.reset()
       backgroundDeliveryTask = nil
@@ -1047,8 +1069,10 @@ extension VitalHealthKitClient {
     forceRemoteCheck: Bool = false
   ) async throws -> LocalSyncState {
     // Before first unlock, a missing state would be mistaken for a new connection.
+    // Public callers, e.g. `connect()`, see the same error as other operations before first
+    // unlock. Sync records it as an expected failure.
     guard isProtectedDataAvailable() else {
-      throw ProtectedDataUnavailableError()
+      throw VitalJWTAuthError.keychainInaccessible
     }
 
     // If we have a LocalSyncState with valid TTL, return it.
@@ -1063,8 +1087,9 @@ extension VitalHealthKitClient {
     guard backendSyncStateParkingLot.tryTo(.enable) else {
       try await backendSyncStateParkingLot.parkIfNeeded()
 
-      // Try again
-      return try await getLocalSyncState(syncID: syncID)
+      // Try again. A forced check must not settle for the state revalidated by the other caller,
+      // which may predate the caller's own change, e.g. in `connect()` or `disconnect()`.
+      return try await getLocalSyncState(syncID: syncID, forceRemoteCheck: forceRemoteCheck)
     }
 
     defer { _ = backendSyncStateParkingLot.tryTo(.disable) }
@@ -1395,6 +1420,12 @@ extension VitalHealthKitClient {
       throw VitalHealthKitClientError.disabledFeature("connect() only works with ConnectionPolicy.explicit.")
     }
 
+    // Before first unlock, the outcome cannot be confirmed or applied to the sync state.
+    // Fail before changing the connection on the backend.
+    guard isProtectedDataAvailable() else {
+      throw VitalJWTAuthError.keychainInaccessible
+    }
+
     try await connectDisconnectParkingLot.semaphore.acquire()
     defer { connectDisconnectParkingLot.semaphore.release() }
 
@@ -1427,6 +1458,12 @@ extension VitalHealthKitClient {
 
     guard configuration.connectionPolicy == .explicit else {
       throw VitalHealthKitClientError.disabledFeature("disconnect() only works with ConnectionPolicy.explicit.")
+    }
+
+    // Before first unlock, the outcome cannot be confirmed or applied to the sync state.
+    // Fail before changing the connection on the backend.
+    guard isProtectedDataAvailable() else {
+      throw VitalJWTAuthError.keychainInaccessible
     }
 
     try await connectDisconnectParkingLot.semaphore.acquire()

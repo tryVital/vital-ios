@@ -61,10 +61,22 @@ extension VitalHealthKitClient {
     let resource = remappedResource.wrapped
     let syncID = mode.syncID(for: remappedResource, tags: tags)
 
+    // A cancelled sync, e.g. by sign-out, must not be deferred for the next user.
+    guard !Task.isCancelled else {
+      return .skipped
+    }
+
     guard isProtectedDataAvailable() else {
       // Sync state reads empty before first unlock. The sync resumes once it is available.
       VitalLogger.healthKit.info("[\(resource.logDescription)] deferred until first unlock", source: "Sync")
       resourcesDeferredUntilUnlock.insert(remappedResource)
+
+      // Protected data may have become available between the check and the insert, after the
+      // unlock handler drained the deferred resources.
+      if isProtectedDataAvailable() {
+        resumeSyncDeferredUntilUnlock()
+      }
+
       return .skipped
     }
 
@@ -607,9 +619,6 @@ private enum PipelineStage {
   }
 }
 
-/// Thrown when sync state is read before first unlock.
-struct ProtectedDataUnavailableError: Error {}
-
 /// Resources whose sync was skipped before first unlock.
 final class DeferredResources: @unchecked Sendable {
   private let lock = NSLock()
@@ -626,6 +635,19 @@ final class DeferredResources: @unchecked Sendable {
       let drained = resources
       resources = []
       return drained
+    }
+  }
+}
+
+final class OnceFlag: @unchecked Sendable {
+  private let lock = NSLock()
+  private var marked = false
+
+  /// - returns: `true` for the first call only.
+  func markOnce() -> Bool {
+    lock.withLock {
+      defer { marked = true }
+      return !marked
     }
   }
 }

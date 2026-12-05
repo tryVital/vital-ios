@@ -35,7 +35,8 @@ device is locked, so a sync cannot run before first unlock regardless of where i
    if the configuration is still in the legacy Keychain item, which happens only on the first
    launch after upgrading from 1.9.1 or earlier.
 4. `setConfiguration` runs synchronously and spawns:
-   - `getLocalSyncState()`, which throws `ProtectedDataUnavailableError` before first unlock.
+   - `getLocalSyncState()`, which throws `VitalJWTAuthError.keychainInaccessible` before first
+     unlock.
    - `checkBackgroundUpdates`, which registers observer queries and enables background
      delivery. This reads only the in-memory configuration, HealthKit authorization status,
      the static list of observed sample types, and `BGTaskScheduler`. It must not read
@@ -56,13 +57,14 @@ device is locked, so a sync cannot run before first unlock regardless of where i
   `protectedDataDidBecomeAvailableNotification` and on foreground.
 
 **Sync**
-- Nothing may read or write UserDefaults sync state before first unlock. The gate is
+- Sync must not read or write UserDefaults sync state before first unlock. The gate is
   `VitalHealthKitClient.isProtectedDataAvailable`, backed by
   `VitalProtectedData.isAvailableAfterFirstUnlock`, and it is checked in:
   - `run(_:_:mode:)`: the resource is recorded in `resourcesDeferredUntilUnlock`, and the
     sync returns `.skipped`.
   - `nudgeHistory`: returns without starting history.
-  - `getLocalSyncState`: throws `ProtectedDataUnavailableError`.
+  - `getLocalSyncState`: throws `VitalJWTAuthError.keychainInaccessible`, which sync records
+    as an expected failure, and which public callers such as `connect()` see as well.
 - The gate runs before `canStartSync`, because the pause flag is itself in UserDefaults and
   reads `false` before first unlock.
 - A skipped sync must not move anchors forward. The HealthKit completion handler is still
@@ -70,12 +72,26 @@ device is locked, so a sync cannot run before first unlock regardless of where i
 - `getLocalSyncState` must never create a new `LocalSyncState` from an empty read. A new state
   starts the backfill over from now, and turns on windowed history.
 
+- `connect()` and `disconnect()` fail with `keychainInaccessible` before first unlock, before
+  changing the connection on the backend, since the outcome cannot be applied to sync state.
+- Some paths outside sync still touch UserDefaults before first unlock: the
+  `pauseSynchronization` setter and getter, `connectionStatus` (read by the unnotified-resource
+  rescue and the public publisher), and the Core connected-source flag. None of them create
+  sync state. A pause set before first unlock may not persist.
+
 **Resuming after unlock**
 - `resumeSyncDeferredUntilUnlock` runs on `protectedDataDidBecomeAvailableNotification` and on
   foreground. It does nothing until protected data is available and the SDK is configured.
+- The first time it finds protected data available in a process, it publishes the
+  connection status again: `connectionStatus` reads sync state, which read empty before.
+- It also requires a signed-in Core SDK: the in-memory configuration outlives sign-out.
+  Sign-out (`resetAutoSync`) forgets the deferred resources.
 - It revalidates `LocalSyncState`, calls `checkBackgroundUpdates` again, and syncs the
   deferred resources inside `withUIKitBackgroundTask`.
-- Calling `checkBackgroundUpdates` again is safe: it rebuilds observers only if the set of
+- `run` checks protected data again after recording a deferred resource, in case the unlock
+  handler drained the set in between.
+- Calling `checkBackgroundUpdates` again is safe: calls are serialized, because it suspends
+  between reading and replacing the observer task. It rebuilds observers only if the set of
   active resources or determined object types has changed. It covers HealthKit reporting
   authorization as undetermined before first unlock, if it does.
 - The deferred set is in memory. If the process dies before unlock, the next launch's
@@ -110,6 +126,12 @@ device is locked, so a sync cannot run before first unlock regardless of where i
   Keychain is a no-op. Only an unreadable Keychain counts: a broken record that fails to be
   deleted also reports `keychainInaccessible`, and must still fail.
 - JWT reconciliation runs again on `protectedDataDidBecomeAvailableNotification`.
+- Session operations hold the session gate. `signOut()` from the `identifyExternalUser`
+  authenticate closure runs inside a nested sign-out scope instead, since the gate is taken.
+  The scope covers only the closure, and only reaches tasks that inherit its task-local
+  value: the closure itself, and `Task {}` created in it. A sign-out from `Task.detached` or
+  another queue waits for the gate, so the closure must not await it. Identification waits for every sign-out admitted by the
+  scope before it continues. A sign-out started after the closure returns acquires the gate.
 
 ## Timings
 
