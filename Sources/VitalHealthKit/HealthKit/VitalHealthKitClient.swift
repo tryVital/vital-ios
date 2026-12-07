@@ -404,15 +404,31 @@ public extension VitalHealthKitClient {
 extension VitalHealthKitClient {
 
   @MainActor
-  private func checkBackgroundUpdates(isBackgroundEnabled: Bool) async throws {
+  func checkBackgroundUpdates(isBackgroundEnabled: Bool) async throws {
     guard isBackgroundEnabled else { return }
 
     try await backgroundUpdatesParkingLot.semaphore.acquire()
     defer { backgroundUpdatesParkingLot.semaphore.release() }
 
+    // Submitted on every check, so that a broken chain of processing tasks is repaired.
+    defer {
+      scope.task(priority: .utility) {
+        await self.submitProcessingTasksIfNeeded()
+      }
+    }
+
+    // HealthKit may report authorization as undetermined before first unlock. Keep the observers
+    // set up at launch until it is available: resuming after unlock checks again.
+    guard backgroundDeliveryTask == nil || protectedData.isAvailable else {
+      VitalLogger.healthKit.info("keeping observers from launch until first unlock", source: "BgDelivery")
+      return
+    }
+
     let state = try await authorizationState(store: self.store)
 
-    let bundles = observedSampleTypeBundles { state.determinedObjectTypes.contains($0) }
+    // Every type asked for. Not `determinedObjectTypes`, which stops at the first determined
+    // optional type of a resource, and so varies between launches.
+    let bundles = observedSampleTypeBundles { state.askedPermissions.contains($0) }
     let observedTypes = Set(bundles.flatMap { $0.map(\.identifier) })
 
     // Reconfigure the observers only if the set of observed types has changed, or we have not
@@ -421,9 +437,6 @@ extension VitalHealthKitClient {
 
     startObservers(for: bundles)
     observedSampleTypesStore.set(observedTypes)
-
-    /// Submit BGProcessingTasks
-    await submitProcessingTasksIfNeeded()
   }
 
   /// Observes the sample types observed at the last authorization check, if any.
@@ -473,9 +486,7 @@ extension VitalHealthKitClient {
     // Read at the time of replacement, not before an await, so the replaced observers are stopped.
     backgroundDeliveryTask?.cancel()
 
-    if bundles.isEmpty {
-      VitalLogger.healthKit.info("Not observing any type")
-    }
+    VitalLogger.healthKit.info("will observe \(bundles.count) bundles", source: "StartObservers")
 
     /// Enable background deliveries
     enableBackgroundDeliveryAfresh(for: bundles.lazy.flatMap { $0 })
@@ -567,7 +578,7 @@ extension VitalHealthKitClient {
       streamContinuation: streamContinuation
     )
 
-    VitalLogger.healthKit.info("observing \(bundles.reduce(0) { $0 + $1.count }) types", source: "BgDelivery")
+    VitalLogger.healthKit.info("did observe \(bundles.reduce(0) { $0 + $1.count }) types", source: "StartObservers")
   }
 
   func syncBackgroundDeliveryBatch(

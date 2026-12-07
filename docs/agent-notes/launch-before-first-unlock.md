@@ -80,6 +80,14 @@ device is locked, so a sync cannot run before first unlock regardless of where i
 - On the first launch with background delivery, there is no stored set, and the observers are
   set up asynchronously after the authorization check. The app is in the foreground then,
   asking for permissions.
+- The observed set is every sample type whose authorization was asked for
+  (`askedPermissions`). Not `determinedObjectTypes`: it stops at the first determined
+  optional type of a resource, and that type varies between launches, which would replace the
+  launch observers every launch.
+- Before first unlock, `checkBackgroundUpdates` keeps the observers set up at launch, since
+  HealthKit may report authorization as undetermined. Resuming after unlock checks again.
+- `checkBackgroundUpdates` submits the BGProcessing task on every check, including when the
+  observed set is unchanged, so that a broken chain of processing tasks is repaired.
 - Observers are started synchronously only on the main thread. App launch runs there. Starting
   them asynchronously from elsewhere could replace the observers set up by the check.
 - Everything `checkBackgroundUpdates` needs must be readable before first unlock. Do not add

@@ -9,6 +9,7 @@ import HealthKit
 final class LaunchObserverSetupTests: XCTestCase {
   private var gistDirectory: URL!
   private let stepCount = HKQuantityType.quantityType(forIdentifier: .stepCount)!
+  private let heartRate = HKQuantityType.quantityType(forIdentifier: .heartRate)!
 
   override func setUp() {
     gistDirectory = FileManager.default.temporaryDirectory
@@ -37,7 +38,7 @@ final class LaunchObserverSetupTests: XCTestCase {
   func testAuthorizationCheckRecordsTypesForNextLaunch() async {
     let observedTypes = ObservedSampleTypesStore(gistStorage: VitalGistStorage(directoryURL: gistDirectory))
     let recorder = StoreRecorder()
-    let client = makeClient(observedTypes: observedTypes, recorder: recorder, determined: [stepCount])
+    let client = makeClient(observedTypes: observedTypes, recorder: recorder, granted: [stepCount])
 
     client.setConfiguration(configuration: .init(backgroundDeliveryEnabled: true))
     XCTAssertEqual(recorder.queryCount, 0, "Nothing is known before the first authorization check")
@@ -49,29 +50,80 @@ final class LaunchObserverSetupTests: XCTestCase {
   }
 
   @MainActor
-  func testUnchangedAuthorizationKeepsObserversFromLaunch() async {
+  func testUnchangedAuthorizationKeepsObserversFromLaunch() async throws {
     let observedTypes = ObservedSampleTypesStore(gistStorage: VitalGistStorage(directoryURL: gistDirectory))
     observedTypes.set([stepCount.identifier])
     let recorder = StoreRecorder()
-    let client = makeClient(observedTypes: observedTypes, recorder: recorder, determined: [stepCount])
+    let client = makeClient(observedTypes: observedTypes, recorder: recorder, granted: [stepCount])
 
     client.setConfiguration(configuration: .init(backgroundDeliveryEnabled: true))
-    let queriesAtLaunch = recorder.queryCount
+    XCTAssertEqual(recorder.queryCount, 1)
 
-    // Let the authorization check run.
-    try? await Task.sleep(nanoseconds: 200_000_000)
+    // Checks are serialized, so this one completes after the one spawned by the configuration.
+    try await client.checkBackgroundUpdates(isBackgroundEnabled: true)
 
-    XCTAssertEqual(recorder.queryCount, queriesAtLaunch)
+    XCTAssertGreaterThan(recorder.authorizationChecks, 0)
+    XCTAssertEqual(recorder.queryCount, 1)
     XCTAssertEqual(recorder.stoppedCount, 0)
+  }
+
+  @MainActor
+  func testChangedAuthorizationReplacesObserversFromLaunch() async throws {
+    let observedTypes = ObservedSampleTypesStore(gistStorage: VitalGistStorage(directoryURL: gistDirectory))
+    observedTypes.set([stepCount.identifier])
+    let recorder = StoreRecorder()
+    let client = makeClient(observedTypes: observedTypes, recorder: recorder, granted: [heartRate])
+
+    client.setConfiguration(configuration: .init(backgroundDeliveryEnabled: true))
+    try await client.checkBackgroundUpdates(isBackgroundEnabled: true)
+
+    XCTAssertEqual(recorder.queryCount, 2)
+    XCTAssertEqual(recorder.stoppedCount, 1)
+    XCTAssertEqual(observedTypes.get(), [heartRate.identifier])
+  }
+
+  @MainActor
+  func testObserversFromLaunchAreKeptUntilFirstUnlock() async throws {
+    let observedTypes = ObservedSampleTypesStore(gistStorage: VitalGistStorage(directoryURL: gistDirectory))
+    observedTypes.set([stepCount.identifier])
+    let recorder = StoreRecorder()
+    // HealthKit may report nothing as determined before first unlock.
+    let client = makeClient(observedTypes: observedTypes, recorder: recorder, granted: [])
+    client.protectedData = ProtectedDataTracker(notificationCenter: NotificationCenter(), probe: { false })
+
+    client.setConfiguration(configuration: .init(backgroundDeliveryEnabled: true))
+    try await client.checkBackgroundUpdates(isBackgroundEnabled: true)
+
+    XCTAssertEqual(recorder.queryCount, 1)
+    XCTAssertEqual(recorder.stoppedCount, 0)
+    XCTAssertEqual(observedTypes.get(), [stepCount.identifier])
+  }
+
+  @MainActor
+  func testAllAskedTypesOfAResourceAreObserved() async throws {
+    let observedTypes = ObservedSampleTypesStore(gistStorage: VitalGistStorage(directoryURL: gistDirectory))
+    let recorder = StoreRecorder()
+    // Meal has only optional types. Every asked one must be observed, not just the first found.
+    let dietary: [HKQuantityType] = [.init(.dietaryProtein), .init(.dietarySugar), .init(.dietaryFiber)]
+    let client = makeClient(observedTypes: observedTypes, recorder: recorder, granted: Set(dietary))
+
+    client.setConfiguration(configuration: .init(backgroundDeliveryEnabled: true))
+    try await client.checkBackgroundUpdates(isBackgroundEnabled: true)
+
+    XCTAssertEqual(observedTypes.get(), Set(dietary.map(\.identifier)))
   }
 
   private func makeClient(
     observedTypes: ObservedSampleTypesStore,
     recorder: StoreRecorder,
-    determined: Set<HKObjectType> = []
+    granted: Set<HKObjectType> = []
   ) -> VitalHealthKitClient {
     var store = VitalHealthKitStore.debug
-    store.authorizationState = { _ in ([:], [:], determined) }
+    store.authorizationState = { _ in
+      recorder.recordAuthorizationCheck()
+      let statuses = Dictionary(uniqueKeysWithValues: granted.map { ($0, HKAuthorizationStatus.sharingAuthorized) })
+      return ([:], statuses, granted)
+    }
     store.execute = { query in recorder.recordQuery(query) }
     store.stop = { _ in recorder.recordStop() }
     store.enableBackgroundDelivery = { type, _, completion in
@@ -102,12 +154,15 @@ private final class StoreRecorder: @unchecked Sendable {
   private var queries: [HKObserverQuery] = []
   private var enabled: Set<String> = []
   private var stops = 0
+  private var checks = 0
 
   var queryCount: Int { lock.withLock { queries.count } }
   var stoppedCount: Int { lock.withLock { stops } }
+  var authorizationChecks: Int { lock.withLock { checks } }
   var enabledTypes: Set<String> { lock.withLock { enabled } }
 
   func recordQuery(_ query: HKObserverQuery) { lock.withLock { queries.append(query) } }
   func recordStop() { lock.withLock { stops += 1 } }
+  func recordAuthorizationCheck() { lock.withLock { checks += 1 } }
   func recordEnabled(_ type: HKObjectType) { lock.withLock { _ = enabled.insert(type.identifier) } }
 }
