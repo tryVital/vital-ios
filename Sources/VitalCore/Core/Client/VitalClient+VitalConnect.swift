@@ -10,7 +10,7 @@ extension VitalClient {
 
     // Before first unlock, the sign-in cannot persist its credentials. Fail before redeeming
     // the invite code.
-    guard Current.isProtectedDataAvailable() else {
+    guard Current.protectedData.isAvailable else {
       throw VitalJWTAuthError.keychainInaccessible
     }
 

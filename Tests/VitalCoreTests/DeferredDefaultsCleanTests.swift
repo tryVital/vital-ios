@@ -118,7 +118,7 @@ final class DeferredDefaultsCleanTests: XCTestCase {
       userDefaults: userDefaults,
       suiteName: suiteName,
       gistStorage: gistStorage,
-      isProtectedDataAvailable: { flag.value }
+      protectedData: ProtectedDataTracker(notificationCenter: NotificationCenter(), probe: { flag.value })
     )
   }
 }

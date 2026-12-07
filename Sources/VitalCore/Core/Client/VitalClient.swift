@@ -349,12 +349,12 @@ public enum AuthenticateRequest {
     // credentials. Fail before asking the app to authenticate, so it does not mint a sign-in
     // token that is thrown away. API-key identification is held back too, so that the outcome
     // does not depend on what the app's authenticate closure returns.
-    guard Current.isProtectedDataAvailable() else {
+    guard Current.protectedData.isAvailable else {
       VitalLogger.core.info("protected data unavailable; authentication deferred", source: "Identify")
       throw VitalJWTAuthError.keychainInaccessible
     }
 
-    let request = try await Self.withNestedSignOuts {
+    let request = try await Self.withSignOutBarrier {
       try await authenticate(externalUserId)
     }
     // Authentication can suspend long enough for an outstanding refresh to invalidate the session.
@@ -445,7 +445,7 @@ public enum AuthenticateRequest {
 
     // Before first unlock, the sign-in cannot persist its credentials. Fail before exchanging
     // the token.
-    guard Current.isProtectedDataAvailable() else {
+    guard Current.protectedData.isAvailable else {
       throw VitalJWTAuthError.keychainInaccessible
     }
 
@@ -677,14 +677,6 @@ public enum AuthenticateRequest {
       return
     }
 
-    func removeMigrationRetry() {
-      NotificationCenter.default.removeObserver(
-        self,
-        name: UIApplication.protectedDataDidBecomeAvailableNotification,
-        object: nil
-      )
-    }
-
     func migrate() throws {
       try migrateSecretsIfNeeded()
       evaluateParams()
@@ -694,27 +686,15 @@ public enum AuthenticateRequest {
       try migrate()
 
     } catch VitalJWTAuthError.keychainInaccessible, VitalKeychainError.interactionNotAllowed {
-      // Register the unlock retry only after an inaccessible read, so the common signed-out path
-      // does not churn observers. Repeated attempts keep only one observer.
-      removeMigrationRetry()
-      NotificationCenter.default.addObserver(
-        self,
-        selector: #selector(protectedDataDidBecomeAvailable),
-        name: UIApplication.protectedDataDidBecomeAvailableNotification,
-        object: nil
-      )
+      if scheduleMigrationRetry() {
+        VitalLogger.core.info("keychain inaccessible; retrying once protected data is available", source: "AutoConfig")
+        return
+      }
 
-      // Protected data may have become available between the failed read and the registration.
-      // Retry once, so that unlock cannot be missed.
+      // Protected data became available after the failed read. Retry once.
       do {
         try migrate()
-        removeMigrationRetry()
-
-      } catch VitalJWTAuthError.keychainInaccessible, VitalKeychainError.interactionNotAllowed {
-        VitalLogger.core.info("keychain inaccessible; scheduled retry on protectedDataDidBecomeAvailable", source: "AutoConfig")
-
       } catch let error {
-        removeMigrationRetry()
         VitalLogger.core.error("unexpected: \(error)", source: "AutoConfig")
       }
 
@@ -723,17 +703,34 @@ public enum AuthenticateRequest {
     }
   }
 
-  @objc(protectedDataDidBecomeAvailableNotification:)
-  private static func protectedDataDidBecomeAvailable(_ notification: Notification) {
+  private static let migrationRetryLock = NSLock()
+  /// The tracker holding the pending migration retry, if any. Tests replace the tracker, and a
+  /// retry pending on a replaced tracker never runs.
+  private static var migrationRetryTracker: ProtectedDataTracker?
 
-    VitalLogger.core.info("protectedDataDidBecomeAvailable", source: "AutoConfig")
-    NotificationCenter.default.removeObserver(
-      self,
-      name: UIApplication.protectedDataDidBecomeAvailableNotification,
-      object: nil
-    )
-    // Remove the old observer first so another inaccessible read can register a new retry.
-    VitalClient.automaticConfiguration()
+  /// Returns `false` if protected data is already available.
+  /// Repeated attempts before first unlock schedule only one retry.
+  private static func scheduleMigrationRetry() -> Bool {
+    migrationRetryLock.withLock {
+      let tracker = Current.protectedData
+
+      if migrationRetryTracker === tracker {
+        return true
+      }
+
+      let isAvailable = tracker.isAvailable(orOnceAvailable: {
+        migrationRetryLock.withLock {
+          if migrationRetryTracker === tracker {
+            migrationRetryTracker = nil
+          }
+        }
+
+        VitalClient.automaticConfiguration()
+      })
+
+      migrationRetryTracker = isAvailable ? nil : tracker
+      return !isAvailable
+    }
   }
 
   private static func bind(_ client: VitalClient, jwtAuth: VitalJWTAuth) {
@@ -755,16 +752,11 @@ public enum AuthenticateRequest {
         VitalLogger.core.info("updated: \(computeStatus(client))", source: "CoreStatus")
       }
       .store(in: &client.cancellables)
-
-    NotificationCenter.default.publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)
-      .sink { [weak client] _ in
-        client?.statusDidChange.send(())
-        client?.scheduleJWTSessionReconciliation()
-      }
-      .store(in: &client.cancellables)
   }
 
-  private func scheduleJWTSessionReconciliation() {
+  /// - parameter retryIfAvailable: Whether to retry right away, if protected data became
+  ///   available after the Keychain read failed.
+  private func scheduleJWTSessionReconciliation(retryIfAvailable: Bool = true) {
     Task { [weak self] in
       guard let self else { return }
       do {
@@ -774,8 +766,31 @@ public enum AuthenticateRequest {
           // replaced the invalid session while this cleanup task was waiting.
           try await self.reconcileJWTSession()
         }
+
+      } catch VitalJWTAuthError.keychainInaccessible {
+        let isAvailable = Current.protectedData.isAvailable(orOnceAvailable: { [weak self] in
+          // Status trusts the startup params while the Keychain is inaccessible.
+          self?.statusDidChange.send(())
+          self?.scheduleJWTSessionReconciliation()
+        })
+
+        guard isAvailable else {
+          VitalLogger.core.info("session reconciliation deferred until first unlock", source: "SignOut")
+          return
+        }
+
+        // A broken record that fails to be deleted also reports an inaccessible Keychain.
+        // Retry only once, so that it cannot loop.
+        if retryIfAvailable {
+          self.statusDidChange.send(())
+          self.scheduleJWTSessionReconciliation(retryIfAvailable: false)
+        } else {
+          VitalLogger.core.error("session reconciliation failed: keychain inaccessible", source: "SignOut")
+        }
+
       } catch {
-        VitalLogger.core.error("session reconciliation deferred: \(error)", source: "SignOut")
+        // Retried on the next launch, or the next time the session is found invalid.
+        VitalLogger.core.error("session reconciliation failed: \(error)", source: "SignOut")
       }
     }
   }
@@ -901,12 +916,12 @@ public enum AuthenticateRequest {
   public func signOut() async {
     // Explicit sign-out must finish even when its caller has been cancelled.
     // `Task.init` inherits task-local values, so a sign-out from inside the `identifyExternalUser`
-    // authenticate closure is still recognized as nested.
+    // authenticate closure still enters its sign-out barrier.
     await Task {
       do {
         // The user asked to sign out: a Keychain record that cannot be deleted right now must not
         // keep them signed in. It is left disowned, and discarded by migration once readable.
-        if let scope = Self.nestedSignOutScope, try await scope.enter() {
+        if let scope = Self.signOutBarrierScope, try await scope.enter() {
           // Identification holds the gate, and waits for this sign-out before it continues.
           // Acquiring the gate here would deadlock.
           defer { scope.exit() }
@@ -920,108 +935,6 @@ public enum AuthenticateRequest {
         VitalLogger.core.error("sign-out failed: \(error)", source: "SignOut")
       }
     }.value
-  }
-
-  /// Sign-outs started while the `identifyExternalUser` authenticate closure runs.
-  ///
-  /// Identification holds the session gate throughout, so these sign-outs cannot acquire it.
-  /// Instead, they run while the scope is open, one at a time. When the closure returns,
-  /// identification closes the scope, and waits for them before it continues. A sign-out started
-  /// after that, e.g., by a task spawned in the closure but not awaited, acquires the gate normally.
-  private final class NestedSignOutScope: @unchecked Sendable {
-    private let lock = NSLock()
-    private let serializer = ParkingLot()
-    private var isOpen = true
-    private var running = 0
-    private var closeWaiter: CheckedContinuation<Void, Never>?
-
-    /// - returns: `false` if the scope has been closed. The caller must acquire the gate instead.
-    func enter() async throws -> Bool {
-      let entered = lock.withLock { () -> Bool in
-        guard isOpen else {
-          return false
-        }
-
-        running += 1
-        return true
-      }
-
-      guard entered else {
-        return false
-      }
-
-      do {
-        try await serializer.semaphore.acquire()
-      } catch let error {
-        finish()
-        throw error
-      }
-
-      return true
-    }
-
-    func exit() {
-      serializer.semaphore.release()
-      finish()
-    }
-
-    /// Stops admitting sign-outs, and waits for the admitted ones.
-    func close() async {
-      await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-        let mustWait = lock.withLock { () -> Bool in
-          isOpen = false
-
-          guard running > 0 else {
-            return false
-          }
-
-          closeWaiter = continuation
-          return true
-        }
-
-        if !mustWait {
-          continuation.resume()
-        }
-      }
-    }
-
-    private func finish() {
-      let waiter = lock.withLock { () -> CheckedContinuation<Void, Never>? in
-        running -= 1
-
-        guard running == 0 else {
-          return nil
-        }
-
-        let waiter = closeWaiter
-        closeWaiter = nil
-        return waiter
-      }
-
-      waiter?.resume()
-    }
-  }
-
-  @TaskLocal private static var nestedSignOutScope: NestedSignOutScope?
-
-  /// Runs the app's authenticate closure, admitting `signOut()` calls made from it.
-  private static func withNestedSignOuts<T>(_ body: () async throws -> T) async throws -> T {
-    let scope = NestedSignOutScope()
-
-    let result: Result<T, any Swift.Error>
-
-    do {
-      let value = try await $nestedSignOutScope.withValue(scope) {
-        try await body()
-      }
-      result = .success(value)
-    } catch let error {
-      result = .failure(error)
-    }
-
-    await scope.close()
-
-    return try result.get()
   }
 
   /// Serializes session operations: identification, sign-in, sign-out and JWT reconciliation.

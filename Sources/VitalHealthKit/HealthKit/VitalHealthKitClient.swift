@@ -96,9 +96,9 @@ public enum PermissionOutcome: Equatable, Sendable {
   internal let backgroundDeliveryEnabled: ProtectedBox<Bool> = .init(value: false)
 
   /// Sync state is stored in UserDefaults, which reads empty before first unlock.
-  var isProtectedDataAvailable: () -> Bool = { VitalProtectedData.isAvailableAfterFirstUnlock }
+  var protectedData = ProtectedDataTracker.shared
+  var isCoreSignedIn: () -> Bool = { VitalClient.status.contains(.signedIn) }
   let resourcesDeferredUntilUnlock = DeferredResources()
-  let protectedDataBecameAvailable = OnceFlag()
   private let backendSyncStateParkingLot = ParkingLot()
   private let connectDisconnectParkingLot = ParkingLot()
 
@@ -184,7 +184,6 @@ public enum PermissionOutcome: Equatable, Sendable {
 
       case .foreground:
         client.retryFailedBackgroundDeliveryEnablement()
-        client.resumeSyncDeferredUntilUnlock()
         client.scheduleDeprioritizedResourceRetries()
 
         // Sync profile since most of the content is not observable.
@@ -584,36 +583,26 @@ extension VitalHealthKitClient {
       .store(in: &cancellables)
   }
 
-  func resumeSyncOnUnlock(notificationCenter: NotificationCenter = .default) {
-    notificationCenter.publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)
-      .sink { [weak self] _ in
-        self?.resumeSyncDeferredUntilUnlock()
-      }
-      .store(in: &cancellables)
+  /// Catches up on work skipped before first unlock, if the SDK launched before it.
+  func resumeSyncOnUnlock() {
+    let isAvailable = protectedData.isAvailable(orOnceAvailable: { [weak self] in
+      self?.resumeSyncDeferredUntilUnlock()
+    })
+
+    if isAvailable {
+      VitalLogger.healthKit.info("available at launch", source: "ProtectedData")
+    }
   }
 
   /// Catches up on work skipped before first unlock: observers that could not be set up because
   /// authorization was undetermined, sync state revalidation, and deferred resource syncs.
   func resumeSyncDeferredUntilUnlock() {
-    guard isProtectedDataAvailable() else {
-      return
-    }
-
     // `connectionStatus` reads sync state, which read empty before first unlock.
-    // Publish it again once, after it becomes readable.
-    if protectedDataBecameAvailable.markOnce() {
-      _connectionStatusDidChange.send(())
-    }
+    _connectionStatusDidChange.send(())
 
-    // The in-memory configuration outlives sign-out, so check the Core SDK status as well.
-    guard
-      self.configuration.isNil() == false,
-      VitalClient.status.contains(.signedIn)
-    else {
+    guard isSignedIn else {
       return
     }
-
-    let resources = resourcesDeferredUntilUnlock.drain()
 
     scope.task(priority: .high) {
       _ = try await self.getLocalSyncState()
@@ -624,6 +613,17 @@ extension VitalHealthKitClient {
         try await self.checkBackgroundUpdates(isBackgroundEnabled: true)
       }
     }
+
+    syncDeferredResources()
+  }
+
+  /// Syncs the resources whose sync was skipped before first unlock.
+  func syncDeferredResources() {
+    guard isSignedIn else {
+      return
+    }
+
+    let resources = resourcesDeferredUntilUnlock.drain()
 
     guard !resources.isEmpty else {
       return
@@ -638,6 +638,11 @@ extension VitalHealthKitClient {
         }
       }
     }
+  }
+
+  /// The in-memory configuration outlives sign-out, so check the Core SDK status as well.
+  private var isSignedIn: Bool {
+    self.configuration.isNil() == false && isCoreSignedIn()
   }
 
   /// Enables background delivery for a new set of observed sample types.
@@ -1071,7 +1076,7 @@ extension VitalHealthKitClient {
     // Before first unlock, a missing state would be mistaken for a new connection.
     // Public callers, e.g. `connect()`, see the same error as other operations before first
     // unlock. Sync records it as an expected failure.
-    guard isProtectedDataAvailable() else {
+    guard protectedData.isAvailable else {
       throw VitalJWTAuthError.keychainInaccessible
     }
 
@@ -1422,7 +1427,7 @@ extension VitalHealthKitClient {
 
     // Before first unlock, the outcome cannot be confirmed or applied to the sync state.
     // Fail before changing the connection on the backend.
-    guard isProtectedDataAvailable() else {
+    guard protectedData.isAvailable else {
       throw VitalJWTAuthError.keychainInaccessible
     }
 
@@ -1462,7 +1467,7 @@ extension VitalHealthKitClient {
 
     // Before first unlock, the outcome cannot be confirmed or applied to the sync state.
     // Fail before changing the connection on the backend.
-    guard isProtectedDataAvailable() else {
+    guard protectedData.isAvailable else {
       throw VitalJWTAuthError.keychainInaccessible
     }
 

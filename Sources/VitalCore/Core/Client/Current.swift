@@ -6,5 +6,5 @@ internal enum Current {
 
   /// Keychain items are `accessibleAfterFirstUnlock`, so they become accessible together with
   /// the data that the probe checks.
-  static var isProtectedDataAvailable: () -> Bool = { VitalProtectedData.isAvailableAfterFirstUnlock }
+  static var protectedData = ProtectedDataTracker.shared
 }

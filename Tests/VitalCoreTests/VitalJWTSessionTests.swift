@@ -15,7 +15,7 @@ final class VitalJWTSessionTests: XCTestCase {
   private var previousStartupStorage: SDKStartupParamsStorage!
   private var previousLegacyJWTGistStorage: LegacyJWTGistStorage!
   private var previousSignOutEpochStorage: SignOutEpochStorage!
-  private var previousIsProtectedDataAvailable: (() -> Bool)!
+  private var previousProtectedData: ProtectedDataTracker!
   private var previousClient: VitalClient!
   private var session: URLSession!
   private var auth: VitalJWTAuth!
@@ -27,7 +27,7 @@ final class VitalJWTSessionTests: XCTestCase {
     previousStartupStorage = Current.startupParamsStorage
     previousLegacyJWTGistStorage = Current.legacyJWTGistStorage
     previousSignOutEpochStorage = Current.signOutEpochStorage
-    previousIsProtectedDataAvailable = Current.isProtectedDataAvailable
+    previousProtectedData = Current.protectedData
     previousClient = VitalClient.sharedNoAutoConfig
     state = SessionTestState()
     let state = self.state!
@@ -62,7 +62,7 @@ final class VitalJWTSessionTests: XCTestCase {
     Current.signOutEpochStorage.get = { state.lock.withLock { state.signOutEpoch } }
     Current.signOutEpochStorage.set = { value in state.lock.withLock { state.signOutEpoch = value } }
     // A locked Keychain simulates the device before first unlock.
-    Current.isProtectedDataAvailable = { state.lock.withLock { !state.locked } }
+    Current.protectedData = ProtectedDataTracker(probe: { state.lock.withLock { !state.locked } })
     let configuration = URLSessionConfiguration.ephemeral
     configuration.protocolClasses = [SessionTestURLProtocol.self]
     session = URLSession(configuration: configuration)
@@ -92,7 +92,7 @@ final class VitalJWTSessionTests: XCTestCase {
     Current.startupParamsStorage = previousStartupStorage
     Current.legacyJWTGistStorage = previousLegacyJWTGistStorage
     Current.signOutEpochStorage = previousSignOutEpochStorage
-    Current.isProtectedDataAvailable = previousIsProtectedDataAvailable
+    Current.protectedData = previousProtectedData
   }
 
   func testMissingRecordSameExternalUserSignsOutAndExchangesAgain() async throws {

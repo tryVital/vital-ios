@@ -18,7 +18,7 @@ extension VitalHealthKitClient {
   func nudgeHistory(_ tags: Set<SyncContextTag>) async {
     guard
       !Task.isCancelled,
-      isProtectedDataAvailable(),
+      protectedData.isAvailable,
       !pauseSynchronization
     else {
       return
@@ -66,15 +66,19 @@ extension VitalHealthKitClient {
       return .skipped
     }
 
-    guard isProtectedDataAvailable() else {
+    guard protectedData.isAvailable else {
       // Sync state reads empty before first unlock. The sync resumes once it is available.
       VitalLogger.healthKit.info("[\(resource.logDescription)] deferred until first unlock", source: "Sync")
+
+      // Recorded before registering, so that the handler finds it.
       resourcesDeferredUntilUnlock.insert(remappedResource)
 
-      // Protected data may have become available between the check and the insert, after the
-      // unlock handler drained the deferred resources.
-      if isProtectedDataAvailable() {
-        resumeSyncDeferredUntilUnlock()
+      let isAvailable = protectedData.isAvailable(orOnceAvailable: { [weak self] in
+        self?.syncDeferredResources()
+      })
+
+      if isAvailable {
+        syncDeferredResources()
       }
 
       return .skipped
@@ -635,19 +639,6 @@ final class DeferredResources: @unchecked Sendable {
       let drained = resources
       resources = []
       return drained
-    }
-  }
-}
-
-final class OnceFlag: @unchecked Sendable {
-  private let lock = NSLock()
-  private var marked = false
-
-  /// - returns: `true` for the first call only.
-  func markOnce() -> Bool {
-    lock.withLock {
-      defer { marked = true }
-      return !marked
     }
   }
 }

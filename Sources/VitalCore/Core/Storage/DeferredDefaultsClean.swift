@@ -13,7 +13,7 @@ internal final class DeferredDefaultsClean: @unchecked Sendable {
   private let userDefaults: UserDefaults
   private let suiteName: String
   private let gistStorage: VitalGistStorage
-  private let isProtectedDataAvailable: () -> Bool
+  private let protectedData: ProtectedDataTracker
   private let lock = NSLock()
 
   /// At most one repeated clear per process, even if the pending flag cannot be cleared.
@@ -23,19 +23,19 @@ internal final class DeferredDefaultsClean: @unchecked Sendable {
     userDefaults: UserDefaults,
     suiteName: String,
     gistStorage: VitalGistStorage = .shared,
-    isProtectedDataAvailable: @escaping () -> Bool = { VitalProtectedData.isAvailableAfterFirstUnlock }
+    protectedData: ProtectedDataTracker = .shared
   ) {
     self.userDefaults = userDefaults
     self.suiteName = suiteName
     self.gistStorage = gistStorage
-    self.isProtectedDataAvailable = isProtectedDataAvailable
+    self.protectedData = protectedData
   }
 
   func clean() {
     lock.withLock {
       // Checked before clearing: if the device unlocks during the clear, the clear may still not
       // have persisted.
-      let wasAvailable = isProtectedDataAvailable()
+      let wasAvailable = protectedData.isAvailable
 
       if !wasAvailable {
         // Recorded before clearing, so that an access racing the unlock repeats the clear.
@@ -57,7 +57,7 @@ internal final class DeferredDefaultsClean: @unchecked Sendable {
       return
     }
 
-    guard isProtectedDataAvailable() else {
+    guard protectedData.isAvailable else {
       return
     }
 

@@ -48,6 +48,25 @@ device is locked, so a sync cannot run before first unlock regardless of where i
 
 ## Invariants
 
+**Tracking protected data**
+- `ProtectedDataTracker` (VitalCore, SPI) is the only place that observes protected data
+  becoming available. Do not observe `protectedDataDidBecomeAvailableNotification` elsewhere
+  for first-unlock work. Background delivery enablement is the exception: it retries on every
+  unlock, since HealthKit can fail it whenever the device is locked.
+- `isAvailable` runs the probe. Use it for guards.
+- `isAvailable(orOnceAvailable:)` registers work to run once protected data becomes
+  available, and returns `false`. If protected data is already available, it returns `true`
+  and the handler never runs: the caller must handle that case itself, since its own failed
+  attempt may have raced the unlock.
+- Handlers run once, on the unlock notification, on entering the foreground (which covers a
+  notification missed while suspended), or on the main queue after any `isAvailable` check
+  finds protected data available. They never run synchronously inside `isAvailable`, because
+  callers may hold locks that the handlers need.
+- Register work only after recording what it must pick up. The tracker registers the handler
+  before probing, so a handler registered while unavailable cannot be missed.
+- Inject the tracker in tests: `Current.protectedData`, `VitalHealthKitClient.protectedData`,
+  and `DeferredDefaultsClean(protectedData:)`.
+
 **Observer setup**
 - `setConfiguration` must stay synchronous, and must start observer setup without waiting on
   the network, the Keychain or UserDefaults.
@@ -58,10 +77,9 @@ device is locked, so a sync cannot run before first unlock regardless of where i
 
 **Sync**
 - Sync must not read or write UserDefaults sync state before first unlock. The gate is
-  `VitalHealthKitClient.isProtectedDataAvailable`, backed by
-  `VitalProtectedData.isAvailableAfterFirstUnlock`, and it is checked in:
-  - `run(_:_:mode:)`: the resource is recorded in `resourcesDeferredUntilUnlock`, and the
-    sync returns `.skipped`.
+  `VitalHealthKitClient.protectedData.isAvailable`, and it is checked in:
+  - `run(_:_:mode:)`: the resource is recorded in `resourcesDeferredUntilUnlock`, then
+    `syncDeferredResources` is registered with the tracker, and the sync returns `.skipped`.
   - `nudgeHistory`: returns without starting history.
   - `getLocalSyncState`: throws `VitalJWTAuthError.keychainInaccessible`, which sync records
     as an expected failure, and which public callers such as `connect()` see as well.
@@ -80,16 +98,16 @@ device is locked, so a sync cannot run before first unlock regardless of where i
   sync state. A pause set before first unlock may not persist.
 
 **Resuming after unlock**
-- `resumeSyncDeferredUntilUnlock` runs on `protectedDataDidBecomeAvailableNotification` and on
-  foreground. It does nothing until protected data is available and the SDK is configured.
-- The first time it finds protected data available in a process, it publishes the
-  connection status again: `connectionStatus` reads sync state, which read empty before.
-- It also requires a signed-in Core SDK: the in-memory configuration outlives sign-out.
-  Sign-out (`resetAutoSync`) forgets the deferred resources.
+- When the Health SDK binds, `resumeSyncOnUnlock` registers `resumeSyncDeferredUntilUnlock`
+  with the tracker. If protected data is already available at launch, nothing is registered.
+- `resumeSyncDeferredUntilUnlock` runs once. It publishes the connection status again:
+  `connectionStatus` reads sync state, which read empty before.
+- It then requires a configured and signed-in SDK, since the in-memory configuration outlives
+  sign-out. Sign-out (`resetAutoSync`) forgets the deferred resources.
 - It revalidates `LocalSyncState`, calls `checkBackgroundUpdates` again, and syncs the
   deferred resources inside `withUIKitBackgroundTask`.
-- `run` checks protected data again after recording a deferred resource, in case the unlock
-  handler drained the set in between.
+- Each deferred sync also registers `syncDeferredResources`, after recording its resource.
+  If protected data became available in between, `run` syncs the deferred resources itself.
 - Calling `checkBackgroundUpdates` again is safe: calls are serialized, because it suspends
   between reading and replacing the observer task. It rebuilds observers only if the set of
   active resources or determined object types has changed. It covers HealthKit reporting
@@ -110,6 +128,9 @@ device is locked, so a sync cannot run before first unlock regardless of where i
   even if the flag cannot be removed.
 
 **Probe**
+- `ProtectedDataProbe` writes a file, rather than reading `UIApplication.isProtectedDataAvailable`:
+  that flag reflects `complete` protection, which is lost every time the device locks, and is
+  main-thread only.
 - A positive result is cached for the process lifetime: once available, the protected data
   stays available until reboot.
 - The probe reads the file if it exists, and otherwise creates it. Both fail before first
@@ -125,9 +146,13 @@ device is locked, so a sync cannot run before first unlock regardless of where i
 - `identifyExternalUser` with the same external user (per startup params) and an unreadable
   Keychain is a no-op. Only an unreadable Keychain counts: a broken record that fails to be
   deleted also reports `keychainInaccessible`, and must still fail.
-- JWT reconciliation runs again on `protectedDataDidBecomeAvailableNotification`.
+- Migration of Keychain secrets in `automaticConfiguration`, and JWT reconciliation, register
+  a retry with the tracker when the Keychain is inaccessible. Repeated migration attempts
+  register one retry. If protected data is available by the time they register, they retry
+  once right away: a broken record that fails to be deleted also reports
+  `keychainInaccessible`, so retrying more would loop.
 - Session operations hold the session gate. `signOut()` from the `identifyExternalUser`
-  authenticate closure runs inside a nested sign-out scope instead, since the gate is taken.
+  authenticate closure runs inside a sign-out barrier scope instead, since the gate is taken.
   The scope covers only the closure, and only reaches tasks that inherit its task-local
   value: the closure itself, and `Task {}` created in it. A sign-out from `Task.detached` or
   another queue waits for the gate, so the closure must not await it. Identification waits for every sign-out admitted by the
