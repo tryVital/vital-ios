@@ -85,6 +85,7 @@ public enum PermissionOutcome: Equatable, Sendable {
 
   let store: VitalHealthKitStore
   let configurationStore: HealthConfigurationStore
+  let observedSampleTypesStore: ObservedSampleTypesStore
   let vitalClient: VitalClientProtocol
 
   let _status: PassthroughSubject<Status, Never>
@@ -130,6 +131,7 @@ public enum PermissionOutcome: Equatable, Sendable {
     store: VitalHealthKitStore = .live,
     storage: VitalHealthKitStorage = .init(storage: .live),
     configurationStore: HealthConfigurationStore = .init(),
+    observedSampleTypesStore: ObservedSampleTypesStore = .init(),
     vitalClient: VitalClientProtocol = .live,
     workoutStreamWorklist: WorkoutStreamWorklistStore = .shared
   ) {
@@ -137,6 +139,7 @@ public enum PermissionOutcome: Equatable, Sendable {
     self.storage = storage
     self.workoutStreamWorklist = workoutStreamWorklist
     self.configurationStore = configurationStore
+    self.observedSampleTypesStore = observedSampleTypesStore
     self.vitalClient = vitalClient
     self.configuration = configuration
 
@@ -284,6 +287,10 @@ public enum PermissionOutcome: Equatable, Sendable {
     if configuration.backgroundDeliveryEnabled && backgroundDeliveryEnabled.value != true {
       backgroundDeliveryEnabled.set(value: true)
 
+      // Before returning: HealthKit requires the observer queries to be set up before app launch
+      // completes. `checkBackgroundUpdates` below reconciles them with the current authorization.
+      observeSampleTypesObservedLastTime()
+
       scope.task(priority: .high) {
         let enabled = await self.backgroundDeliveryEnabled.get()
         try await self.checkBackgroundUpdates(isBackgroundEnabled: enabled)
@@ -383,8 +390,8 @@ public extension VitalHealthKitClient {
 
   private struct BackgroundDeliveryTask {
     let task: TaskHandle?
-    let resources: Set<RemappedVitalResource>
-    let objectTypes: Set<HKObjectType>
+    /// Identifiers of the observed sample types.
+    let observedTypes: Set<String>
     let streamContinuation: AsyncStream<BackgroundDeliveryStage>.Continuation
 
     func cancel() {
@@ -404,23 +411,67 @@ extension VitalHealthKitClient {
     defer { backgroundUpdatesParkingLot.semaphore.release() }
 
     let state = try await authorizationState(store: self.store)
-    let currentTask = self.backgroundDeliveryTask
 
-    // Reconfigure the task only if the set of resources has changed, or we have not configured it
-    // before.
-    guard
-      state.activeResources != currentTask?.resources
-        || state.determinedObjectTypes != currentTask?.objectTypes
-    else { return }
+    let bundles = observedSampleTypeBundles { state.determinedObjectTypes.contains($0) }
+    let observedTypes = Set(bundles.flatMap { $0.map(\.identifier) })
 
-    /// If it's already running, cancel it
-    currentTask?.cancel()
+    // Reconfigure the observers only if the set of observed types has changed, or we have not
+    // configured them before.
+    guard observedTypes != backgroundDeliveryTask?.observedTypes else { return }
 
-    let bundles: Set<[HKSampleType]> = Set(
+    startObservers(for: bundles)
+    observedSampleTypesStore.set(observedTypes)
+
+    /// Submit BGProcessingTasks
+    await submitProcessingTasksIfNeeded()
+  }
+
+  /// Observes the sample types observed at the last authorization check, if any.
+  ///
+  /// Called synchronously during app launch, since HealthKit requires the observer queries to be
+  /// set up before `application(_:didFinishLaunchingWithOptions:)` returns.
+  private func observeSampleTypesObservedLastTime() {
+    guard let observedTypes = observedSampleTypesStore.get() else {
+      // First launch with background delivery: `checkBackgroundUpdates` sets them up.
+      VitalLogger.healthKit.info("no observed types from last launch", source: "BgDelivery")
+      return
+    }
+
+    guard Thread.isMainThread else {
+      // Not during app launch, which runs on the main thread. Starting the observers
+      // asynchronously could replace the ones set up by `checkBackgroundUpdates`.
+      VitalLogger.healthKit.info("not on main thread; deferring to authorization check", source: "BgDelivery")
+      return
+    }
+
+    MainActor.assumeIsolated {
+      guard backgroundDeliveryTask == nil else {
+        return
+      }
+
+      startObservers(for: observedSampleTypeBundles { observedTypes.contains($0.identifier) })
+    }
+  }
+
+  /// The observed sample types, grouped into the bundles observed by one query, keeping only
+  /// the types in `isIncluded`.
+  private func observedSampleTypeBundles(
+    _ isIncluded: (HKSampleType) -> Bool
+  ) -> Set<[HKSampleType]> {
+    Set(
       observedSampleTypes()
-        .map { Set($0).intersection(state.determinedObjectTypes).compactMap { $0 as? HKSampleType } }
+        .map { $0.filter(isIncluded) }
         .filter { !$0.isEmpty }
     )
+  }
+
+  /// Replaces the observers, and enables background delivery for their sample types.
+  ///
+  /// Synchronous, so that it can run during app launch.
+  @MainActor
+  private func startObservers(for bundles: Set<[HKSampleType]>) {
+    // Read at the time of replacement, not before an await, so the replaced observers are stopped.
+    backgroundDeliveryTask?.cancel()
 
     if bundles.isEmpty {
       VitalLogger.healthKit.info("Not observing any type")
@@ -428,9 +479,6 @@ extension VitalHealthKitClient {
 
     /// Enable background deliveries
     enableBackgroundDeliveryAfresh(for: bundles.lazy.flatMap { $0 })
-
-    /// Submit BGProcessingTasks
-    await submitProcessingTasksIfNeeded()
 
     let stream: AsyncStream<BackgroundDeliveryStage>
     let streamContinuation: AsyncStream<BackgroundDeliveryStage>.Continuation
@@ -515,10 +563,11 @@ extension VitalHealthKitClient {
 
     self.backgroundDeliveryTask = BackgroundDeliveryTask(
       task: payloadListener,
-      resources: state.activeResources,
-      objectTypes: state.determinedObjectTypes,
+      observedTypes: Set(bundles.flatMap { $0.map(\.identifier) }),
       streamContinuation: streamContinuation
     )
+
+    VitalLogger.healthKit.info("observing \(bundles.reduce(0) { $0 + $1.count }) types", source: "BgDelivery")
   }
 
   func syncBackgroundDeliveryBatch(

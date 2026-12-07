@@ -34,13 +34,18 @@ device is locked, so a sync cannot run before first unlock regardless of where i
 3. `HealthConfigurationStore.get()` reads the configuration from Gist Storage. It throws only
    if the configuration is still in the legacy Keychain item, which happens only on the first
    launch after upgrading from 1.9.1 or earlier.
-4. `setConfiguration` runs synchronously and spawns:
+4. `setConfiguration` runs synchronously. Before it returns, on the main thread, it starts the
+   observer queries and enables background delivery for the sample types observed at the last
+   authorization check, read from Gist Storage (`ObservedSampleTypesStore`). HealthKit requires
+   the observer queries to be set up before `application(_:didFinishLaunchingWithOptions:)`
+   returns. It then spawns:
    - `getLocalSyncState()`, which throws `VitalJWTAuthError.keychainInaccessible` before first
      unlock.
-   - `checkBackgroundUpdates`, which registers observer queries and enables background
-     delivery. This reads only the in-memory configuration, HealthKit authorization status,
-     the static list of observed sample types, and `BGTaskScheduler`. It must not read
-     UserDefaults.
+   - `checkBackgroundUpdates`, which checks the authorization status, and replaces the
+     observers only if the set of observed types has changed. It stores the new set for the
+     next launch. It reads only the in-memory configuration, HealthKit authorization status,
+     the static list of observed sample types, Gist Storage and `BGTaskScheduler`. It must not
+     read UserDefaults.
    - `scheduleUnnotifiedResourceRescue`, 1 second later.
 5. `VitalClient.automaticConfiguration()` configures the Core SDK from startup params in Gist
    Storage. JWT session reconciliation is scheduled, and is deferred while the Keychain is
@@ -68,8 +73,15 @@ device is locked, so a sync cannot run before first unlock regardless of where i
   and `DeferredDefaultsClean(protectedData:)`.
 
 **Observer setup**
-- `setConfiguration` must stay synchronous, and must start observer setup without waiting on
-  the network, the Keychain or UserDefaults.
+- `setConfiguration` must stay synchronous, and must execute the observer queries before it
+  returns, without an async hop, and without waiting on the network, the Keychain, UserDefaults
+  or HealthKit authorization status. The authorization status cannot be read synchronously, so
+  the observed set comes from Gist Storage.
+- On the first launch with background delivery, there is no stored set, and the observers are
+  set up asynchronously after the authorization check. The app is in the foreground then,
+  asking for permissions.
+- Observers are started synchronously only on the main thread. App launch runs there. Starting
+  them asynchronously from elsewhere could replace the observers set up by the check.
 - Everything `checkBackgroundUpdates` needs must be readable before first unlock. Do not add
   a UserDefaults or Keychain read to this path. Store new inputs in Gist Storage.
 - Enabling background delivery commonly fails before first unlock. Failures are retried on
