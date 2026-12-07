@@ -105,7 +105,7 @@ extension Libre1Connection {
       WithViewStore(self.store) { viewStore in
         VStack {
           VStack(alignment: .center, spacing: 5) {
-            LazyImage(source: url(for: viewStore.device), resizingMode: .aspectFit)
+            LazyImage(url: url(for: viewStore.device)) { $0.image?.resizable().aspectRatio(contentMode: .fit) }
               .frame(width: 200, height: 200, alignment: .leading)
             
             Text("\(viewStore.status.rawValue)")

@@ -85,6 +85,7 @@ public enum PermissionOutcome: Equatable, Sendable {
 
   let store: VitalHealthKitStore
   let configurationStore: HealthConfigurationStore
+  let observedSampleTypesStore: ObservedSampleTypesStore
   let vitalClient: VitalClientProtocol
 
   let _status: PassthroughSubject<Status, Never>
@@ -94,8 +95,17 @@ public enum PermissionOutcome: Equatable, Sendable {
   private var cancellables: Set<AnyCancellable> = []
 
   internal let backgroundDeliveryEnabled: ProtectedBox<Bool> = .init(value: false)
+
+  /// Sync state is stored in UserDefaults, which reads empty before first unlock.
+  var protectedData = ProtectedDataTracker.shared
+  var isCoreSignedIn: () -> Bool = { VitalClient.status.contains(.signedIn) }
+  let resourcesDeferredUntilUnlock = DeferredResources()
   private let backendSyncStateParkingLot = ParkingLot()
   private let connectDisconnectParkingLot = ParkingLot()
+
+  /// `checkBackgroundUpdates` suspends between reading and replacing the observer task.
+  /// Overlapping calls would each register a set of observers.
+  private let backgroundUpdatesParkingLot = ParkingLot()
 
   let configuration: ProtectedBox<Configuration>
 
@@ -121,6 +131,7 @@ public enum PermissionOutcome: Equatable, Sendable {
     store: VitalHealthKitStore = .live,
     storage: VitalHealthKitStorage = .init(storage: .live),
     configurationStore: HealthConfigurationStore = .init(),
+    observedSampleTypesStore: ObservedSampleTypesStore = .init(),
     vitalClient: VitalClientProtocol = .live,
     workoutStreamWorklist: WorkoutStreamWorklistStore = .shared
   ) {
@@ -128,6 +139,7 @@ public enum PermissionOutcome: Equatable, Sendable {
     self.storage = storage
     self.workoutStreamWorklist = workoutStreamWorklist
     self.configurationStore = configurationStore
+    self.observedSampleTypesStore = observedSampleTypesStore
     self.vitalClient = vitalClient
     self.configuration = configuration
 
@@ -162,6 +174,7 @@ public enum PermissionOutcome: Equatable, Sendable {
     client.registerProcessingTaskHandlers()
 
     client.retryBackgroundDeliveryEnablementOnUnlock()
+    client.resumeSyncOnUnlock()
 
     AppStateTracker.shared.register { state in
       Task { @MainActor in
@@ -274,6 +287,10 @@ public enum PermissionOutcome: Equatable, Sendable {
     if configuration.backgroundDeliveryEnabled && backgroundDeliveryEnabled.value != true {
       backgroundDeliveryEnabled.set(value: true)
 
+      // Before returning: HealthKit requires the observer queries to be set up before app launch
+      // completes. `checkBackgroundUpdates` below reconciles them with the current authorization.
+      observeSampleTypesObservedLastTime()
+
       scope.task(priority: .high) {
         let enabled = await self.backgroundDeliveryEnabled.get()
         try await self.checkBackgroundUpdates(isBackgroundEnabled: enabled)
@@ -373,8 +390,8 @@ public extension VitalHealthKitClient {
 
   private struct BackgroundDeliveryTask {
     let task: TaskHandle?
-    let resources: Set<RemappedVitalResource>
-    let objectTypes: Set<HKObjectType>
+    /// Identifiers of the observed sample types.
+    let observedTypes: Set<String>
     let streamContinuation: AsyncStream<BackgroundDeliveryStage>.Continuation
 
     func cancel() {
@@ -387,37 +404,93 @@ public extension VitalHealthKitClient {
 extension VitalHealthKitClient {
 
   @MainActor
-  private func checkBackgroundUpdates(isBackgroundEnabled: Bool) async throws {
+  func checkBackgroundUpdates(isBackgroundEnabled: Bool) async throws {
     guard isBackgroundEnabled else { return }
 
+    try await backgroundUpdatesParkingLot.semaphore.acquire()
+    defer { backgroundUpdatesParkingLot.semaphore.release() }
+
+    // Submitted on every check, so that a broken chain of processing tasks is repaired.
+    defer {
+      scope.task(priority: .utility) {
+        await self.submitProcessingTasksIfNeeded()
+      }
+    }
+
+    // HealthKit may report authorization as undetermined before first unlock. Keep the observers
+    // set up at launch until it is available: resuming after unlock checks again.
+    guard backgroundDeliveryTask == nil || protectedData.isAvailable else {
+      VitalLogger.healthKit.info("keeping observers from launch until first unlock", source: "BgDelivery")
+      return
+    }
+
     let state = try await authorizationState(store: self.store)
-    let currentTask = self.backgroundDeliveryTask
 
-    // Reconfigure the task only if the set of resources has changed, or we have not configured it
-    // before.
-    guard
-      state.activeResources != currentTask?.resources
-        || state.determinedObjectTypes != currentTask?.objectTypes
-    else { return }
+    // Every type asked for. Not `determinedObjectTypes`, which stops at the first determined
+    // optional type of a resource, and so varies between launches.
+    let bundles = observedSampleTypeBundles { state.askedPermissions.contains($0) }
+    let observedTypes = Set(bundles.flatMap { $0.map(\.identifier) })
 
-    /// If it's already running, cancel it
-    currentTask?.cancel()
+    // Reconfigure the observers only if the set of observed types has changed, or we have not
+    // configured them before.
+    guard observedTypes != backgroundDeliveryTask?.observedTypes else { return }
 
-    let bundles: Set<[HKSampleType]> = Set(
+    startObservers(for: bundles)
+    observedSampleTypesStore.set(observedTypes)
+  }
+
+  /// Observes the sample types observed at the last authorization check, if any.
+  ///
+  /// Called synchronously during app launch, since HealthKit requires the observer queries to be
+  /// set up before `application(_:didFinishLaunchingWithOptions:)` returns.
+  private func observeSampleTypesObservedLastTime() {
+    guard let observedTypes = observedSampleTypesStore.get() else {
+      // First launch with background delivery: `checkBackgroundUpdates` sets them up.
+      VitalLogger.healthKit.info("no observed types from last launch", source: "BgDelivery")
+      return
+    }
+
+    guard Thread.isMainThread else {
+      // Not during app launch, which runs on the main thread. Starting the observers
+      // asynchronously could replace the ones set up by `checkBackgroundUpdates`.
+      VitalLogger.healthKit.info("not on main thread; deferring to authorization check", source: "BgDelivery")
+      return
+    }
+
+    MainActor.assumeIsolated {
+      guard backgroundDeliveryTask == nil else {
+        return
+      }
+
+      startObservers(for: observedSampleTypeBundles { observedTypes.contains($0.identifier) })
+    }
+  }
+
+  /// The observed sample types, grouped into the bundles observed by one query, keeping only
+  /// the types in `isIncluded`.
+  private func observedSampleTypeBundles(
+    _ isIncluded: (HKSampleType) -> Bool
+  ) -> Set<[HKSampleType]> {
+    Set(
       observedSampleTypes()
-        .map { Set($0).intersection(state.determinedObjectTypes).compactMap { $0 as? HKSampleType } }
+        .map { $0.filter(isIncluded) }
         .filter { !$0.isEmpty }
     )
+  }
 
-    if bundles.isEmpty {
-      VitalLogger.healthKit.info("Not observing any type")
-    }
+  /// Replaces the observers, and enables background delivery for their sample types.
+  ///
+  /// Synchronous, so that it can run during app launch.
+  @MainActor
+  private func startObservers(for bundles: Set<[HKSampleType]>) {
+    // Read at the time of replacement, not before an await, so the replaced observers are stopped.
+    backgroundDeliveryTask?.cancel()
+
+    let typesCount = bundles.reduce(0) { $0 + $1.count }
+    VitalLogger.healthKit.info("will observe \(typesCount) types", source: "StartObservers")
 
     /// Enable background deliveries
     enableBackgroundDeliveryAfresh(for: bundles.lazy.flatMap { $0 })
-
-    /// Submit BGProcessingTasks
-    await submitProcessingTasksIfNeeded()
 
     let stream: AsyncStream<BackgroundDeliveryStage>
     let streamContinuation: AsyncStream<BackgroundDeliveryStage>.Continuation
@@ -502,10 +575,11 @@ extension VitalHealthKitClient {
 
     self.backgroundDeliveryTask = BackgroundDeliveryTask(
       task: payloadListener,
-      resources: state.activeResources,
-      objectTypes: state.determinedObjectTypes,
+      observedTypes: Set(bundles.flatMap { $0.map(\.identifier) }),
       streamContinuation: streamContinuation
     )
+
+    VitalLogger.healthKit.info("did observe \(typesCount) types", source: "StartObservers")
   }
 
   func syncBackgroundDeliveryBatch(
@@ -513,10 +587,26 @@ extension VitalHealthKitClient {
     concurrently: Bool,
     deadline: DispatchTime
   ) async -> Bool {
+    guard let duration = backgroundSyncDuration(deadline: deadline, currentTime: .now()) else {
+      return false
+    }
+
+    return await syncBackgroundDeliveryBatch(prioritizedResources, concurrently: concurrently) {
+      try? await Task.sleep(nanoseconds: UInt64(duration * Double(NSEC_PER_SEC)))
+    }
+  }
+
+  /// - parameter deadlineReached: Returns when the deadline is reached. Tests use it to reach
+  ///   the deadline at a chosen point, rather than after a fixed time.
+  func syncBackgroundDeliveryBatch(
+    _ prioritizedResources: [RemappedVitalResource],
+    concurrently: Bool,
+    deadlineReached: @Sendable @escaping () async -> Void
+  ) async -> Bool {
     let tags: Set<SyncContextTag> = [.healthKit]
     let containsWorkoutDelivery = prioritizedResources.contains { $0.wrapped == .workout }
 
-    return await withDeadline(deadline) {
+    return await withDeadline(reached: deadlineReached) {
       if concurrently {
         await withTaskGroup(of: Void.self) { group in
           for resource in prioritizedResources {
@@ -568,6 +658,68 @@ extension VitalHealthKitClient {
         self?.retryFailedBackgroundDeliveryEnablement()
       }
       .store(in: &cancellables)
+  }
+
+  /// Catches up on work skipped before first unlock, if the SDK launched before it.
+  func resumeSyncOnUnlock() {
+    let isAvailable = protectedData.isAvailable(orOnceAvailable: { [weak self] in
+      self?.resumeSyncDeferredUntilUnlock()
+    })
+
+    if isAvailable {
+      VitalLogger.healthKit.info("available at launch", source: "ProtectedData")
+    }
+  }
+
+  /// Catches up on work skipped before first unlock: observers that could not be set up because
+  /// authorization was undetermined, sync state revalidation, and deferred resource syncs.
+  func resumeSyncDeferredUntilUnlock() {
+    // `connectionStatus` reads sync state, which read empty before first unlock.
+    _connectionStatusDidChange.send(())
+
+    guard isSignedIn else {
+      return
+    }
+
+    scope.task(priority: .high) {
+      _ = try await self.getLocalSyncState()
+    }
+
+    if backgroundDeliveryEnabled.value == true {
+      scope.task(priority: .high) {
+        try await self.checkBackgroundUpdates(isBackgroundEnabled: true)
+      }
+    }
+
+    syncDeferredResources()
+  }
+
+  /// Syncs the resources whose sync was skipped before first unlock.
+  func syncDeferredResources() {
+    guard isSignedIn else {
+      return
+    }
+
+    let resources = resourcesDeferredUntilUnlock.drain()
+
+    guard !resources.isEmpty else {
+      return
+    }
+
+    VitalLogger.healthKit.info("syncing \(resources.count) deferred resources", source: "ProtectedData")
+
+    scope.task(priority: .high) {
+      await self.withUIKitBackgroundTask("vital-sync-deferred-until-unlock") {
+        for resource in resources {
+          await self.sync(resource, [.maintenanceTask])
+        }
+      }
+    }
+  }
+
+  /// The in-memory configuration outlives sign-out, so check the Core SDK status as well.
+  private var isSignedIn: Bool {
+    self.configuration.isNil() == false && isCoreSignedIn()
   }
 
   /// Enables background delivery for a new set of observed sample types.
@@ -784,6 +936,7 @@ extension VitalHealthKitClient {
       _continuation = continuation
 
       var queries: [HKObserverQuery] = []
+      let pending = PendingDeliveries()
 
       for typesToObserve in typesBundle {
 
@@ -793,8 +946,11 @@ extension VitalHealthKitClient {
 
         let query = HKObserverQuery(queryDescriptors: descriptors) { query, sampleTypes, handler, error in
 
+          // The completion handler must be called on every path: HealthKit backs off background
+          // delivery after missed calls. Errors are expected when the device is locked.
           guard error == nil else {
             VitalLogger.healthKit.error("observer errored for \(typesToObserve.map(\.shortenedIdentifier)); error = \(String(describing: error)).", source: "HealthKit")
+            handler()
             return
           }
 
@@ -802,6 +958,7 @@ extension VitalHealthKitClient {
           // populated.
           guard let sampleTypes = sampleTypes else {
             VitalLogger.healthKit.error("unexpected callout with no sample type", source: "HealthKit")
+            handler()
             return
           }
 
@@ -818,14 +975,10 @@ extension VitalHealthKitClient {
             let remapped = Set(matches.map(VitalHealthKitStore.remapResource))
               .sorted(by: { $0.wrapped.priority < $1.wrapped.priority })
 
-            let payload = BackgroundDeliveryPayload(
-              resources: remapped,
-              completion: { completion in
-                if completion == .completed {
-                  handler()
-                }
-              }
-            )
+            guard let payload = pending.payload(resources: remapped, handler: handler) else {
+              VitalLogger.healthKit.info("observers replaced; completed callout", source: "HealthKit")
+              return
+            }
             VitalLogger.healthKit.info("notified: \(payload)", source: "HealthKit")
 
             continuation.yield(.received(payload))
@@ -846,6 +999,9 @@ extension VitalHealthKitClient {
         queries.forEach { query in
           self.store.stop(query)
         }
+
+        // Payloads buffered in the stream are dropped with it.
+        pending.close()
       }
     }
 
@@ -861,12 +1017,16 @@ extension VitalHealthKitClient {
       _continuation = continuation
 
       var queries: [HKObserverQuery] = []
+      let pending = PendingDeliveries()
 
       for sampleType in sampleTypes {
         let query = HKObserverQuery(sampleType: sampleType, predicate: nil) { query, handler, error in
 
+          // The completion handler must be called on every path: HealthKit backs off background
+          // delivery after missed calls. Errors are expected when the device is locked.
           guard error == nil else {
             VitalLogger.healthKit.error("observer errored for \(sampleType.shortenedIdentifier); error = \(String(describing: error)).", source: "HealthKit")
+            handler()
             return
           }
 
@@ -876,14 +1036,10 @@ extension VitalHealthKitClient {
 
           VitalLogger.healthKit.info("notified: \(remapped.map(\.wrapped.logDescription).joined(separator: ","))", source: "HealthKit")
 
-          let payload = BackgroundDeliveryPayload(
-            resources: remapped,
-            completion: { completion in
-              if completion == .completed {
-                handler()
-              }
-            }
-          )
+          guard let payload = pending.payload(resources: remapped, handler: handler) else {
+            VitalLogger.healthKit.info("observers replaced; completed callout", source: "HealthKit")
+            return
+          }
           VitalLogger.healthKit.info("notified: \(payload)", source: "HealthKit")
 
           continuation.yield(.received(payload))
@@ -903,6 +1059,9 @@ extension VitalHealthKitClient {
         queries.forEach { query in
           self.store.stop(query)
         }
+
+        // Payloads buffered in the stream are dropped with it.
+        pending.close()
       }
     }
 
@@ -979,6 +1138,9 @@ extension VitalHealthKitClient {
     await store.disableBackgroundDelivery()
 
     // Keep the cancelled scope installed until foreground-visible state is cleared.
+    // Syncs deferred until first unlock belong to the signed-out user.
+    _ = resourcesDeferredUntilUnlock.drain()
+
     await MainActor.run {
       history.reset()
       backgroundDeliveryTask = nil
@@ -995,6 +1157,13 @@ extension VitalHealthKitClient {
     syncID: SyncProgress.SyncID? = nil,
     forceRemoteCheck: Bool = false
   ) async throws -> LocalSyncState {
+    // Before first unlock, a missing state would be mistaken for a new connection.
+    // Public callers, e.g. `connect()`, see the same error as other operations before first
+    // unlock. Sync records it as an expected failure.
+    guard protectedData.isAvailable else {
+      throw VitalJWTAuthError.keychainInaccessible
+    }
+
     // If we have a LocalSyncState with valid TTL, return it.
     if
       let state = storage.getLocalSyncState(),
@@ -1007,8 +1176,9 @@ extension VitalHealthKitClient {
     guard backendSyncStateParkingLot.tryTo(.enable) else {
       try await backendSyncStateParkingLot.parkIfNeeded()
 
-      // Try again
-      return try await getLocalSyncState(syncID: syncID)
+      // Try again. A forced check must not settle for the state revalidated by the other caller,
+      // which may predate the caller's own change, e.g. in `connect()` or `disconnect()`.
+      return try await getLocalSyncState(syncID: syncID, forceRemoteCheck: forceRemoteCheck)
     }
 
     defer { _ = backendSyncStateParkingLot.tryTo(.disable) }
@@ -1117,13 +1287,25 @@ extension VitalHealthKitClient {
       return false
     }
 
+    return await withDeadline(
+      reached: { try? await Task.sleep(nanoseconds: UInt64(duration * Double(NSEC_PER_SEC))) },
+      operation: operation
+    )
+  }
+
+  /// Runs `operation`, and cancels it once `reached` returns.
+  /// - returns: Whether `operation` completed before the deadline.
+  private func withDeadline(
+    reached: @Sendable @escaping () async -> Void,
+    operation: @Sendable @escaping () async -> Void
+  ) async -> Bool {
     return await withTaskGroup(of: Bool.self, returning: Bool.self) { group in
       group.addTask {
         await operation()
         return true
       }
       group.addTask {
-        try? await Task.sleep(nanoseconds: UInt64(duration * Double(NSEC_PER_SEC)))
+        await reached()
         return false
       }
 
@@ -1339,6 +1521,12 @@ extension VitalHealthKitClient {
       throw VitalHealthKitClientError.disabledFeature("connect() only works with ConnectionPolicy.explicit.")
     }
 
+    // Before first unlock, the outcome cannot be confirmed or applied to the sync state.
+    // Fail before changing the connection on the backend.
+    guard protectedData.isAvailable else {
+      throw VitalJWTAuthError.keychainInaccessible
+    }
+
     try await connectDisconnectParkingLot.semaphore.acquire()
     defer { connectDisconnectParkingLot.semaphore.release() }
 
@@ -1371,6 +1559,12 @@ extension VitalHealthKitClient {
 
     guard configuration.connectionPolicy == .explicit else {
       throw VitalHealthKitClientError.disabledFeature("disconnect() only works with ConnectionPolicy.explicit.")
+    }
+
+    // Before first unlock, the outcome cannot be confirmed or applied to the sync state.
+    // Fail before changing the connection on the backend.
+    guard protectedData.isAvailable else {
+      throw VitalJWTAuthError.keychainInaccessible
     }
 
     try await connectDisconnectParkingLot.semaphore.acquire()

@@ -18,6 +18,7 @@ extension VitalHealthKitClient {
   func nudgeHistory(_ tags: Set<SyncContextTag>) async {
     guard
       !Task.isCancelled,
+      protectedData.isAvailable,
       !pauseSynchronization
     else {
       return
@@ -59,6 +60,29 @@ extension VitalHealthKitClient {
     let progressStore = SyncProgressStore.shared
     let resource = remappedResource.wrapped
     let syncID = mode.syncID(for: remappedResource, tags: tags)
+
+    // A cancelled sync, e.g. by sign-out, must not be deferred for the next user.
+    guard !Task.isCancelled else {
+      return .skipped
+    }
+
+    guard protectedData.isAvailable else {
+      // Sync state reads empty before first unlock. The sync resumes once it is available.
+      VitalLogger.healthKit.info("[\(resource.logDescription)] deferred until first unlock", source: "Sync")
+
+      // Recorded before registering, so that the handler finds it.
+      resourcesDeferredUntilUnlock.insert(remappedResource)
+
+      let isAvailable = protectedData.isAvailable(orOnceAvailable: { [weak self] in
+        self?.syncDeferredResources()
+      })
+
+      if isAvailable {
+        syncDeferredResources()
+      }
+
+      return .skipped
+    }
 
     guard canStartSync(resource) else {
       return .skipped
@@ -595,6 +619,26 @@ private enum PipelineStage {
       return "timedOut"
     case .success:
       return "success"
+    }
+  }
+}
+
+/// Resources whose sync was skipped before first unlock.
+final class DeferredResources: @unchecked Sendable {
+  private let lock = NSLock()
+  private var resources: Set<RemappedVitalResource> = []
+
+  func insert(_ resource: RemappedVitalResource) {
+    lock.withLock {
+      _ = resources.insert(resource)
+    }
+  }
+
+  func drain() -> Set<RemappedVitalResource> {
+    lock.withLock {
+      let drained = resources
+      resources = []
+      return drained
     }
   }
 }

@@ -1,7 +1,7 @@
 Pod::Spec.new do |s|
     s.name = 'VitalHealthKit'
     s.version = '1.10.0'
-    s.license = 'AGPL v3.0'
+    s.license = { :type => 'MIT', :file => 'LICENSE' }
     s.summary = 'The official Swift Library for Vital API, HealthKit and Devices'
     s.homepage = 'https://github.com/tryVital/vital-ios'
     s.authors = { 'Vital' => 'contact@tryVital.io' }

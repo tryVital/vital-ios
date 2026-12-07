@@ -14,7 +14,7 @@ public protocol GistKey<T> {
 /// first unlock time window.
 @_spi(VitalSDKInternals)
 public final class VitalGistStorage: @unchecked Sendable {
-  private static let defaultDirectoryURL = {
+  static let defaultDirectoryURL = {
     let applicationSupport: URL
 
     if #available(iOS 16.0, *) {

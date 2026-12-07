@@ -265,15 +265,22 @@ public enum AuthenticateRequest {
   /// | None | User A | Sign In user A |
   ///
   /// Your `authenticate` closure can throw CancellationError to abort the identify operation.
-  /// It must only fetch and return credentials: do not invoke or await SDK lifecycle operations
-  /// (`signIn`, `signOut`, or `identifyExternalUser`) from it. Session operations are serialized,
-  /// so awaiting a nested lifecycle operation would deadlock.
+  /// It should only fetch and return credentials. Calling `signOut()` from it is supported, either
+  /// awaited directly, or from a `Task` created in it. A sign-out started any other way, e.g.,
+  /// from `Task.detached` or a callback on another queue, waits for identification to finish, so
+  /// the closure must not await it.
+  /// Do not invoke or await `signIn` or `identifyExternalUser` from it: session operations are
+  /// serialized, so awaiting a nested sign-in or identification would deadlock.
   ///
   /// JWT sessions are checked before skipping identification for the same external user.
   /// Missing or corrupt credentials cause sign-out (including Health SDK sync-state cleanup)
   /// before authentication. Sessions requiring reauthentication exchange a fresh token.
-  /// `VitalJWTAuthError.keychainInaccessible` means verification must be retried when protected
-  /// data is available; it does not reset the session.
+  ///
+  /// Before first unlock, the JWT session cannot be verified. Identifying the same external user
+  /// is then a no-op, and the session is verified once protected data becomes available.
+  /// Identifying a different external user throws `VitalJWTAuthError.keychainInaccessible`,
+  /// which means identification must be retried when protected data is available. It does not
+  /// reset the session.
   ///
   /// You should identify at regular and signficant moments in your app user lifecycle to ensure that it stays in sync with
   /// the Vital Mobile SDK user state. For example:
@@ -299,8 +306,25 @@ public enum AuthenticateRequest {
     let client = shared
 
     // Identification and cleanup cannot overlap, including cleanup scheduled by JWT invalidation.
-    try await sessionParkingLot.semaphore.acquire()
-    defer { sessionParkingLot.semaphore.release() }
+    try await withSessionGate {
+      try await client.identifyExternalUserWhileHoldingGate(externalUserId, authenticate: authenticate)
+    }
+  }
+
+  private func identifyExternalUserWhileHoldingGate(
+    _ externalUserId: String,
+    authenticate: @Sendable (_ externalUserId: String) async throws -> AuthenticateRequest
+  ) async throws {
+    let client = self
+
+    // Before first unlock, the JWT session cannot be verified. Startup params are readable,
+    // and they are the install-scoped record of the identified user. If they name the same
+    // external user, this is a no-op, as it was before session verification was introduced.
+    // The session is verified when protected data becomes available.
+    if try await isIdentifiedJWTUserWithInaccessibleKeychain(externalUserId) {
+      VitalLogger.core.info("keychain inaccessible; same external user; skipped", source: "Identify")
+      return
+    }
 
     let session = try await client.reconcileJWTSession()
 
@@ -321,7 +345,18 @@ public enum AuthenticateRequest {
       }
     }
 
-    let request = try await authenticate(externalUserId)
+    // Before first unlock, no session change can complete: a JWT sign-in cannot persist its
+    // credentials. Fail before asking the app to authenticate, so it does not mint a sign-in
+    // token that is thrown away. API-key identification is held back too, so that the outcome
+    // does not depend on what the app's authenticate closure returns.
+    guard Current.protectedData.isAvailable else {
+      VitalLogger.core.info("protected data unavailable; authentication deferred", source: "Identify")
+      throw VitalJWTAuthError.keychainInaccessible
+    }
+
+    let request = try await Self.withSignOutBarrier {
+      try await authenticate(externalUserId)
+    }
     // Authentication can suspend long enough for an outstanding refresh to invalidate the session.
     try await client.reconcileJWTSession()
     let authStrategy: ConfigurationStrategy
@@ -375,7 +410,7 @@ public enum AuthenticateRequest {
 
     VitalLogger.core.info("identified external user \(externalUserId); user_id = \(resolvedUserId))", source: "Identify")
 
-    shared.statusDidChange.send(())
+    client.statusDidChange.send(())
   }
 
 
@@ -408,13 +443,18 @@ public enum AuthenticateRequest {
     // Make sure client has been setup & automaticConfiguration has been ran once
     let client = shared
 
-    try await sessionParkingLot.semaphore.acquire()
-    defer { sessionParkingLot.semaphore.release() }
+    // Before first unlock, the sign-in cannot persist its credentials. Fail before exchanging
+    // the token.
+    guard Current.protectedData.isAvailable else {
+      throw VitalJWTAuthError.keychainInaccessible
+    }
 
-    try await client.reconcileJWTSession()
-    try await client.signOutAPIKeySessionForJWTSignIn()
+    return try await withSessionGate {
+      try await client.reconcileJWTSession()
+      try await client.signOutAPIKeySessionForJWTSignIn()
 
-    return try await Self._privateSignIn(withRawToken: token, configuration: configuration)
+      return try await Self._privateSignIn(withRawToken: token, configuration: configuration)
+    }
   }
 
   @discardableResult
@@ -637,14 +677,6 @@ public enum AuthenticateRequest {
       return
     }
 
-    func removeMigrationRetry() {
-      NotificationCenter.default.removeObserver(
-        self,
-        name: UIApplication.protectedDataDidBecomeAvailableNotification,
-        object: nil
-      )
-    }
-
     func migrate() throws {
       try migrateSecretsIfNeeded()
       evaluateParams()
@@ -654,27 +686,15 @@ public enum AuthenticateRequest {
       try migrate()
 
     } catch VitalJWTAuthError.keychainInaccessible, VitalKeychainError.interactionNotAllowed {
-      // Register the unlock retry only after an inaccessible read, so the common signed-out path
-      // does not churn observers. Repeated attempts keep only one observer.
-      removeMigrationRetry()
-      NotificationCenter.default.addObserver(
-        self,
-        selector: #selector(protectedDataDidBecomeAvailable),
-        name: UIApplication.protectedDataDidBecomeAvailableNotification,
-        object: nil
-      )
+      if scheduleMigrationRetry() {
+        VitalLogger.core.info("keychain inaccessible; retrying once protected data is available", source: "AutoConfig")
+        return
+      }
 
-      // Protected data may have become available between the failed read and the registration.
-      // Retry once, so that unlock cannot be missed.
+      // Protected data became available after the failed read. Retry once.
       do {
         try migrate()
-        removeMigrationRetry()
-
-      } catch VitalJWTAuthError.keychainInaccessible, VitalKeychainError.interactionNotAllowed {
-        VitalLogger.core.info("keychain inaccessible; scheduled retry on protectedDataDidBecomeAvailable", source: "AutoConfig")
-
       } catch let error {
-        removeMigrationRetry()
         VitalLogger.core.error("unexpected: \(error)", source: "AutoConfig")
       }
 
@@ -683,17 +703,34 @@ public enum AuthenticateRequest {
     }
   }
 
-  @objc(protectedDataDidBecomeAvailableNotification:)
-  private static func protectedDataDidBecomeAvailable(_ notification: Notification) {
+  private static let migrationRetryLock = NSLock()
+  /// The tracker holding the pending migration retry, if any. Tests replace the tracker, and a
+  /// retry pending on a replaced tracker never runs.
+  private static var migrationRetryTracker: ProtectedDataTracker?
 
-    VitalLogger.core.info("protectedDataDidBecomeAvailable", source: "AutoConfig")
-    NotificationCenter.default.removeObserver(
-      self,
-      name: UIApplication.protectedDataDidBecomeAvailableNotification,
-      object: nil
-    )
-    // Remove the old observer first so another inaccessible read can register a new retry.
-    VitalClient.automaticConfiguration()
+  /// Returns `false` if protected data is already available.
+  /// Repeated attempts before first unlock schedule only one retry.
+  private static func scheduleMigrationRetry() -> Bool {
+    migrationRetryLock.withLock {
+      let tracker = Current.protectedData
+
+      if migrationRetryTracker === tracker {
+        return true
+      }
+
+      let isAvailable = tracker.isAvailable(orOnceAvailable: {
+        migrationRetryLock.withLock {
+          if migrationRetryTracker === tracker {
+            migrationRetryTracker = nil
+          }
+        }
+
+        VitalClient.automaticConfiguration()
+      })
+
+      migrationRetryTracker = isAvailable ? nil : tracker
+      return !isAvailable
+    }
   }
 
   private static func bind(_ client: VitalClient, jwtAuth: VitalJWTAuth) {
@@ -715,27 +752,45 @@ public enum AuthenticateRequest {
         VitalLogger.core.info("updated: \(computeStatus(client))", source: "CoreStatus")
       }
       .store(in: &client.cancellables)
-
-    NotificationCenter.default.publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)
-      .sink { [weak client] _ in
-        client?.statusDidChange.send(())
-        client?.scheduleJWTSessionReconciliation()
-      }
-      .store(in: &client.cancellables)
   }
 
-  private func scheduleJWTSessionReconciliation() {
+  /// - parameter retryIfAvailable: Whether to retry right away, if protected data became
+  ///   available after the Keychain read failed.
+  private func scheduleJWTSessionReconciliation(retryIfAvailable: Bool = true) {
     Task { [weak self] in
       guard let self else { return }
       do {
-        try await Self.sessionParkingLot.semaphore.acquire()
-        defer { Self.sessionParkingLot.semaphore.release() }
-        guard Self.clientInitLock.withLock({ Self.client === self }) else { return }
-        // Recheck after acquiring the gate: a newer JWT or API-key session may have
-        // replaced the invalid session while this cleanup task was waiting.
-        try await reconcileJWTSession()
+        try await Self.withSessionGate {
+          guard Self.clientInitLock.withLock({ Self.client === self }) else { return }
+          // Recheck after acquiring the gate: a newer JWT or API-key session may have
+          // replaced the invalid session while this cleanup task was waiting.
+          try await self.reconcileJWTSession()
+        }
+
+      } catch VitalJWTAuthError.keychainInaccessible {
+        let isAvailable = Current.protectedData.isAvailable(orOnceAvailable: { [weak self] in
+          // Status trusts the startup params while the Keychain is inaccessible.
+          self?.statusDidChange.send(())
+          self?.scheduleJWTSessionReconciliation()
+        })
+
+        guard isAvailable else {
+          VitalLogger.core.info("session reconciliation deferred until first unlock", source: "SignOut")
+          return
+        }
+
+        // A broken record that fails to be deleted also reports an inaccessible Keychain.
+        // Retry only once, so that it cannot loop.
+        if retryIfAvailable {
+          self.statusDidChange.send(())
+          self.scheduleJWTSessionReconciliation(retryIfAvailable: false)
+        } else {
+          VitalLogger.core.error("session reconciliation failed: keychain inaccessible", source: "SignOut")
+        }
+
       } catch {
-        VitalLogger.core.error("session reconciliation deferred: \(error)", source: "SignOut")
+        // Retried on the next launch, or the next time the session is found invalid.
+        VitalLogger.core.error("session reconciliation failed: \(error)", source: "SignOut")
       }
     }
   }
@@ -860,17 +915,57 @@ public enum AuthenticateRequest {
 
   public func signOut() async {
     // Explicit sign-out must finish even when its caller has been cancelled.
+    // `Task.init` inherits task-local values, so a sign-out from inside the `identifyExternalUser`
+    // authenticate closure still enters its sign-out barrier.
     await Task {
       do {
-        try await Self.sessionParkingLot.semaphore.acquire()
-        defer { Self.sessionParkingLot.semaphore.release() }
         // The user asked to sign out: a Keychain record that cannot be deleted right now must not
         // keep them signed in. It is left disowned, and discarded by migration once readable.
-        try await signOutSession(requireCredentialDeletion: false)
+        if let scope = Self.signOutBarrierScope, try await scope.enter() {
+          // Identification holds the gate, and waits for this sign-out before it continues.
+          // Acquiring the gate here would deadlock.
+          defer { scope.exit() }
+          try await signOutSession(requireCredentialDeletion: false)
+        } else {
+          try await Self.withSessionGate {
+            try await self.signOutSession(requireCredentialDeletion: false)
+          }
+        }
       } catch {
         VitalLogger.core.error("sign-out failed: \(error)", source: "SignOut")
       }
     }.value
+  }
+
+  /// Serializes session operations: identification, sign-in, sign-out and JWT reconciliation.
+  private static func withSessionGate<T>(_ body: () async throws -> T) async throws -> T {
+    try await sessionParkingLot.semaphore.acquire()
+    defer { sessionParkingLot.semaphore.release() }
+
+    return try await body()
+  }
+
+  /// Whether `externalUserId` is the identified JWT user, and the Keychain cannot be read.
+  ///
+  /// Only an inaccessible read counts: a broken record that fails to be deleted during cleanup
+  /// also reports `keychainInaccessible`, but it must not be skipped.
+  private func isIdentifiedJWTUserWithInaccessibleKeychain(_ externalUserId: String) async throws -> Bool {
+    guard
+      let params = Current.startupParamsStorage.get(),
+      params.externalUserId == externalUserId,
+      case .jwt = params.authStrategy
+    else {
+      return false
+    }
+
+    do {
+      // Read-only: undecodable records are reported as missing, without cleanup.
+      _ = try await jwtAuth.sessionSnapshot(notifyInvalidation: false)
+      return false
+
+    } catch VitalJWTAuthError.keychainInaccessible {
+      return true
+    }
   }
 
   /// Called only while holding the session gate. An inaccessible Keychain is not a broken session.

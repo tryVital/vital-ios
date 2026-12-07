@@ -7,6 +7,13 @@ extension VitalClient {
   @_spi(VitalConnectApp)
   public static func signInWithInviteCode(_ code: String) async throws -> InviteCodeMetadata {
     let environment = try detectEnvironment(fromCode: code)
+
+    // Before first unlock, the sign-in cannot persist its credentials. Fail before redeeming
+    // the invite code.
+    guard Current.protectedData.isAvailable else {
+      throw VitalJWTAuthError.keychainInaccessible
+    }
+
     let credentials = try await exchangeInviteCode(code: code, environment: environment)
 
     try await VitalClient.signInOutsideIdentify(withRawToken: credentials.signInToken)

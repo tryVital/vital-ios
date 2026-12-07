@@ -74,6 +74,8 @@ final class AppStateTracker {
     DispatchQueue.main.async {
       self.powerStateDidChange()
     }
+    VitalLogger.healthKit.info("\(state)", source: "AppState")
+    VitalLogger.healthKit.info("did finish launching", source: "AppStateTracker")
   }
 
   @objc
