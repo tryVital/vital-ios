@@ -526,10 +526,26 @@ extension VitalHealthKitClient {
     concurrently: Bool,
     deadline: DispatchTime
   ) async -> Bool {
+    guard let duration = backgroundSyncDuration(deadline: deadline, currentTime: .now()) else {
+      return false
+    }
+
+    return await syncBackgroundDeliveryBatch(prioritizedResources, concurrently: concurrently) {
+      try? await Task.sleep(nanoseconds: UInt64(duration * Double(NSEC_PER_SEC)))
+    }
+  }
+
+  /// - parameter deadlineReached: Returns when the deadline is reached. Tests use it to reach
+  ///   the deadline at a chosen point, rather than after a fixed time.
+  func syncBackgroundDeliveryBatch(
+    _ prioritizedResources: [RemappedVitalResource],
+    concurrently: Bool,
+    deadlineReached: @Sendable @escaping () async -> Void
+  ) async -> Bool {
     let tags: Set<SyncContextTag> = [.healthKit]
     let containsWorkoutDelivery = prioritizedResources.contains { $0.wrapped == .workout }
 
-    return await withDeadline(deadline) {
+    return await withDeadline(reached: deadlineReached) {
       if concurrently {
         await withTaskGroup(of: Void.self) { group in
           for resource in prioritizedResources {
@@ -1203,13 +1219,25 @@ extension VitalHealthKitClient {
       return false
     }
 
+    return await withDeadline(
+      reached: { try? await Task.sleep(nanoseconds: UInt64(duration * Double(NSEC_PER_SEC))) },
+      operation: operation
+    )
+  }
+
+  /// Runs `operation`, and cancels it once `reached` returns.
+  /// - returns: Whether `operation` completed before the deadline.
+  private func withDeadline(
+    reached: @Sendable @escaping () async -> Void,
+    operation: @Sendable @escaping () async -> Void
+  ) async -> Bool {
     return await withTaskGroup(of: Bool.self, returning: Bool.self) { group in
       group.addTask {
         await operation()
         return true
       }
       group.addTask {
-        try? await Task.sleep(nanoseconds: UInt64(duration * Double(NSEC_PER_SEC)))
+        await reached()
         return false
       }
 

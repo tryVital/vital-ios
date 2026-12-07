@@ -26,7 +26,9 @@ final class HistoricalBackfillTests: XCTestCase {
   }
 
   @MainActor
-  func waitUntil(timeout: TimeInterval = 5, _ condition: @escaping () -> Bool) async {
+  /// Returns as soon as `condition` holds. The timeout only bounds a failing test, so it is
+  /// generous: CI runners can be much slower than a local machine.
+  func waitUntil(timeout: TimeInterval = 30, _ condition: @escaping () -> Bool) async {
     let deadline = Date().addingTimeInterval(timeout)
     while !condition() && Date() < deadline {
       try? await Task.sleep(nanoseconds: 10_000_000)
@@ -548,6 +550,8 @@ final class HistoricalBackfillTests: XCTestCase {
     store.readResource = { resource, _, _, _ in (payloads[resource.wrapped], []) }
     var uploads: [(stage: Stage, name: String)] = []
     var historyCancelled = false
+    var signalHistoryStarted: AsyncStream<Void>.Continuation!
+    let historyStarted = AsyncStream<Void> { signalHistoryStarted = $0 }
     var backend = VitalClientProtocol.debug
     backend.sdkStartHistoricalStage = { _ in nil }
     backend.post = { data, stage, _, _, _, _, _, _ in
@@ -557,6 +561,7 @@ final class HistoricalBackfillTests: XCTestCase {
 
       case .historical:
         await MainActor.run { uploads.append((.historical, data.name)) }
+        signalHistoryStarted.yield()
         if blockHistoryUntilDeadline {
           do {
             try await Task.sleep(nanoseconds: 60 * NSEC_PER_SEC)
@@ -578,8 +583,17 @@ final class HistoricalBackfillTests: XCTestCase {
       vitalClient: backend,
       workoutStreamWorklist: worklist
     )
-    let deadline = blockHistoryUntilDeadline ? DispatchTime.now() + .seconds(5) : backgroundSyncDeadline()
-    let completed = await client.syncBackgroundDeliveryBatch(resources, concurrently: false, deadline: deadline)
+    let completed: Bool
+    if blockHistoryUntilDeadline {
+      // The deadline is reached once history has started, however long the daily syncs take.
+      completed = await client.syncBackgroundDeliveryBatch(resources, concurrently: false) {
+        for await _ in historyStarted {
+          return
+        }
+      }
+    } else {
+      completed = await client.syncBackgroundDeliveryBatch(resources, concurrently: false, deadline: backgroundSyncDeadline())
+    }
     return (completed, uploads, expectedNames, historyCancelled)
   }
 
@@ -2309,7 +2323,8 @@ final class HistoricalBackfillTests: XCTestCase {
     let checkpoint = try XCTUnwrap(storage.historicalBackfill(for: resource))
     AppStateTracker.shared.transition(to: .background)
     client.history.appStateDidChange()
-    await waitUntil(timeout: 25) { cancelled.value == true }
+    // The background budget is real time. Allow for a slow runner on top of it.
+    await waitUntil(timeout: backgroundSyncBudget + 30) { cancelled.value == true }
     XCTAssertFalse(storage.historicalStageDone(for: resource))
     XCTAssertEqual(try storage.historicalBackfill(for: resource)?.windowEnd, checkpoint.windowEnd)
     XCTAssertEqual(recent, 1)
