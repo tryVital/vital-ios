@@ -486,7 +486,8 @@ extension VitalHealthKitClient {
     // Read at the time of replacement, not before an await, so the replaced observers are stopped.
     backgroundDeliveryTask?.cancel()
 
-    VitalLogger.healthKit.info("will observe \(bundles.count) bundles", source: "StartObservers")
+    let typesCount = bundles.reduce(0) { $0 + $1.count }
+    VitalLogger.healthKit.info("will observe \(typesCount) types", source: "StartObservers")
 
     /// Enable background deliveries
     enableBackgroundDeliveryAfresh(for: bundles.lazy.flatMap { $0 })
@@ -578,7 +579,7 @@ extension VitalHealthKitClient {
       streamContinuation: streamContinuation
     )
 
-    VitalLogger.healthKit.info("did observe \(bundles.reduce(0) { $0 + $1.count }) types", source: "StartObservers")
+    VitalLogger.healthKit.info("did observe \(typesCount) types", source: "StartObservers")
   }
 
   func syncBackgroundDeliveryBatch(
@@ -935,6 +936,7 @@ extension VitalHealthKitClient {
       _continuation = continuation
 
       var queries: [HKObserverQuery] = []
+      let pending = PendingDeliveries()
 
       for typesToObserve in typesBundle {
 
@@ -944,8 +946,11 @@ extension VitalHealthKitClient {
 
         let query = HKObserverQuery(queryDescriptors: descriptors) { query, sampleTypes, handler, error in
 
+          // The completion handler must be called on every path: HealthKit backs off background
+          // delivery after missed calls. Errors are expected when the device is locked.
           guard error == nil else {
             VitalLogger.healthKit.error("observer errored for \(typesToObserve.map(\.shortenedIdentifier)); error = \(String(describing: error)).", source: "HealthKit")
+            handler()
             return
           }
 
@@ -953,6 +958,7 @@ extension VitalHealthKitClient {
           // populated.
           guard let sampleTypes = sampleTypes else {
             VitalLogger.healthKit.error("unexpected callout with no sample type", source: "HealthKit")
+            handler()
             return
           }
 
@@ -969,14 +975,10 @@ extension VitalHealthKitClient {
             let remapped = Set(matches.map(VitalHealthKitStore.remapResource))
               .sorted(by: { $0.wrapped.priority < $1.wrapped.priority })
 
-            let payload = BackgroundDeliveryPayload(
-              resources: remapped,
-              completion: { completion in
-                if completion == .completed {
-                  handler()
-                }
-              }
-            )
+            guard let payload = pending.payload(resources: remapped, handler: handler) else {
+              VitalLogger.healthKit.info("observers replaced; completed callout", source: "HealthKit")
+              return
+            }
             VitalLogger.healthKit.info("notified: \(payload)", source: "HealthKit")
 
             continuation.yield(.received(payload))
@@ -997,6 +999,9 @@ extension VitalHealthKitClient {
         queries.forEach { query in
           self.store.stop(query)
         }
+
+        // Payloads buffered in the stream are dropped with it.
+        pending.close()
       }
     }
 
@@ -1012,12 +1017,16 @@ extension VitalHealthKitClient {
       _continuation = continuation
 
       var queries: [HKObserverQuery] = []
+      let pending = PendingDeliveries()
 
       for sampleType in sampleTypes {
         let query = HKObserverQuery(sampleType: sampleType, predicate: nil) { query, handler, error in
 
+          // The completion handler must be called on every path: HealthKit backs off background
+          // delivery after missed calls. Errors are expected when the device is locked.
           guard error == nil else {
             VitalLogger.healthKit.error("observer errored for \(sampleType.shortenedIdentifier); error = \(String(describing: error)).", source: "HealthKit")
+            handler()
             return
           }
 
@@ -1027,14 +1036,10 @@ extension VitalHealthKitClient {
 
           VitalLogger.healthKit.info("notified: \(remapped.map(\.wrapped.logDescription).joined(separator: ","))", source: "HealthKit")
 
-          let payload = BackgroundDeliveryPayload(
-            resources: remapped,
-            completion: { completion in
-              if completion == .completed {
-                handler()
-              }
-            }
-          )
+          guard let payload = pending.payload(resources: remapped, handler: handler) else {
+            VitalLogger.healthKit.info("observers replaced; completed callout", source: "HealthKit")
+            return
+          }
           VitalLogger.healthKit.info("notified: \(payload)", source: "HealthKit")
 
           continuation.yield(.received(payload))
@@ -1054,6 +1059,9 @@ extension VitalHealthKitClient {
         queries.forEach { query in
           self.store.stop(query)
         }
+
+        // Payloads buffered in the stream are dropped with it.
+        pending.close()
       }
     }
 
