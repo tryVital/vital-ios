@@ -7,6 +7,8 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		9AE7AC8530C6F193009EDB45 /* Nuke in Frameworks */ = {isa = PBXBuildFile; productRef = 9AE7AC8430C6F193009EDB45 /* Nuke */; };
+		9AE7AC8730C6F193009EDB45 /* NukeUI in Frameworks */ = {isa = PBXBuildFile; productRef = 9AE7AC8630C6F193009EDB45 /* NukeUI */; };
 		E83CAEED27F79BCF001EDB12 /* DevicesExample.swift in Sources */ = {isa = PBXBuildFile; fileRef = E83CAEEC27F79BCF001EDB12 /* DevicesExample.swift */; };
 		E84BB6602816C2280075327D /* LinkCreation.swift in Sources */ = {isa = PBXBuildFile; fileRef = E84BB65F2816C2280075327D /* LinkCreation.swift */; };
 		E85A25AC27D6AAFA00B2212C /* Root.swift in Sources */ = {isa = PBXBuildFile; fileRef = E85A258427D6AAF900B2212C /* Root.swift */; };
@@ -21,7 +23,6 @@
 		E892239727D7A29F00733C13 /* HealthKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = E892239627D7A29F00733C13 /* HealthKit.framework */; };
 		E8A286E127FC7BB400F1F1B1 /* ComposableArchitecture in Frameworks */ = {isa = PBXBuildFile; productRef = E8A286E027FC7BB400F1F1B1 /* ComposableArchitecture */; };
 		E8A286E827FC8CDE00F1F1B1 /* Devices+Support.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8A286E727FC8CDE00F1F1B1 /* Devices+Support.swift */; };
-		E8A286EB27FC92DF00F1F1B1 /* NukeUI in Frameworks */ = {isa = PBXBuildFile; productRef = E8A286EA27FC92DF00F1F1B1 /* NukeUI */; };
 		E8A286ED27FC992900F1F1B1 /* DeviceConnection.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8A286EC27FC992900F1F1B1 /* DeviceConnection.swift */; };
 		E8A286F027FD85E300F1F1B1 /* Reducer.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8A286EF27FD85E300F1F1B1 /* Reducer.swift */; };
 		E8A286F227FDA44600F1F1B1 /* Identifiable.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8A286F127FDA44600F1F1B1 /* Identifiable.swift */; };
@@ -57,13 +58,14 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				E8A286EB27FC92DF00F1F1B1 /* NukeUI in Frameworks */,
 				E87E67E728A53E2600B9CAB3 /* VitalCore in Frameworks */,
 				E87E67EB28A53E2600B9CAB3 /* VitalHealthKit in Frameworks */,
+				9AE7AC8530C6F193009EDB45 /* Nuke in Frameworks */,
 				E8D530C52819C8D100E74B83 /* BetterSafariView in Frameworks */,
 				E892239727D7A29F00733C13 /* HealthKit.framework in Frameworks */,
 				E8A286E127FC7BB400F1F1B1 /* ComposableArchitecture in Frameworks */,
 				E87E67E928A53E2600B9CAB3 /* VitalDevices in Frameworks */,
+				9AE7AC8730C6F193009EDB45 /* NukeUI in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -193,11 +195,12 @@
 			name = "Example (iOS)";
 			packageProductDependencies = (
 				E8A286E027FC7BB400F1F1B1 /* ComposableArchitecture */,
-				E8A286EA27FC92DF00F1F1B1 /* NukeUI */,
 				E8D530C42819C8D100E74B83 /* BetterSafariView */,
 				E87E67E628A53E2600B9CAB3 /* VitalCore */,
 				E87E67E828A53E2600B9CAB3 /* VitalDevices */,
 				E87E67EA28A53E2600B9CAB3 /* VitalHealthKit */,
+				9AE7AC8430C6F193009EDB45 /* Nuke */,
+				9AE7AC8630C6F193009EDB45 /* NukeUI */,
 			);
 			productName = "Example (iOS)";
 			productReference = E85A258B27D6AAFA00B2212C /* Example.app */;
@@ -229,8 +232,8 @@
 			mainGroup = E85A257E27D6AAF900B2212C;
 			packageReferences = (
 				E8A286DF27FC7BB400F1F1B1 /* XCRemoteSwiftPackageReference "swift-composable-architecture" */,
-				E8A286E927FC92DE00F1F1B1 /* XCRemoteSwiftPackageReference "NukeUI" */,
 				E8D530C32819C8D100E74B83 /* XCRemoteSwiftPackageReference "BetterSafariView" */,
+				9AE7AC8330C6F193009EDB45 /* XCRemoteSwiftPackageReference "Nuke" */,
 			);
 			productRefGroup = E85A258C27D6AAFA00B2212C /* Products */;
 			projectDirPath = "";
@@ -415,6 +418,7 @@
 				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
 				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
 				INFOPLIST_KEY_UIUserInterfaceStyle = Light;
+				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
@@ -452,6 +456,7 @@
 				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
 				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
 				INFOPLIST_KEY_UIUserInterfaceStyle = Light;
+				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
@@ -490,20 +495,20 @@
 /* End XCConfigurationList section */
 
 /* Begin XCRemoteSwiftPackageReference section */
+		9AE7AC8330C6F193009EDB45 /* XCRemoteSwiftPackageReference "Nuke" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/kean/Nuke";
+			requirement = {
+				kind = upToNextMajorVersion;
+				minimumVersion = 14.0.0;
+			};
+		};
 		E8A286DF27FC7BB400F1F1B1 /* XCRemoteSwiftPackageReference "swift-composable-architecture" */ = {
 			isa = XCRemoteSwiftPackageReference;
 			repositoryURL = "https://github.com/pointfreeco/swift-composable-architecture.git";
 			requirement = {
 				kind = upToNextMajorVersion;
 				minimumVersion = 0.9.0;
-			};
-		};
-		E8A286E927FC92DE00F1F1B1 /* XCRemoteSwiftPackageReference "NukeUI" */ = {
-			isa = XCRemoteSwiftPackageReference;
-			repositoryURL = "https://github.com/kean/NukeUI";
-			requirement = {
-				kind = upToNextMajorVersion;
-				minimumVersion = 0.8.3;
 			};
 		};
 		E8D530C32819C8D100E74B83 /* XCRemoteSwiftPackageReference "BetterSafariView" */ = {
@@ -517,6 +522,16 @@
 /* End XCRemoteSwiftPackageReference section */
 
 /* Begin XCSwiftPackageProductDependency section */
+		9AE7AC8430C6F193009EDB45 /* Nuke */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 9AE7AC8330C6F193009EDB45 /* XCRemoteSwiftPackageReference "Nuke" */;
+			productName = Nuke;
+		};
+		9AE7AC8630C6F193009EDB45 /* NukeUI */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 9AE7AC8330C6F193009EDB45 /* XCRemoteSwiftPackageReference "Nuke" */;
+			productName = NukeUI;
+		};
 		E87E67E628A53E2600B9CAB3 /* VitalCore */ = {
 			isa = XCSwiftPackageProductDependency;
 			productName = VitalCore;
@@ -533,11 +548,6 @@
 			isa = XCSwiftPackageProductDependency;
 			package = E8A286DF27FC7BB400F1F1B1 /* XCRemoteSwiftPackageReference "swift-composable-architecture" */;
 			productName = ComposableArchitecture;
-		};
-		E8A286EA27FC92DF00F1F1B1 /* NukeUI */ = {
-			isa = XCSwiftPackageProductDependency;
-			package = E8A286E927FC92DE00F1F1B1 /* XCRemoteSwiftPackageReference "NukeUI" */;
-			productName = NukeUI;
 		};
 		E8D530C42819C8D100E74B83 /* BetterSafariView */ = {
 			isa = XCSwiftPackageProductDependency;

@@ -152,7 +152,7 @@ extension DevicesExample {
           )
         ) {
           HStack {
-            LazyImage(source: url(for: device), resizingMode: .aspectFit)
+            LazyImage(url: url(for: device)) { $0.image?.resizable().aspectRatio(contentMode: .fit) }
               .frame(width: 50, height: 50, alignment: .leading)
             
             VStack(alignment: .leading) {
@@ -188,7 +188,7 @@ extension DevicesExample {
           )
         ) {
           HStack {
-            LazyImage(source: url(for: device), resizingMode: .aspectFit)
+            LazyImage(url: url(for: device)) { $0.image?.resizable().aspectRatio(contentMode: .fit) }
               .frame(width: 50, height: 50, alignment: .leading)
             
             VStack(alignment: .leading) {
