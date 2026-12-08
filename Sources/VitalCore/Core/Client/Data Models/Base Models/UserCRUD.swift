@@ -124,6 +124,8 @@ public struct UserSDKHealthKitParams: Codable {
   }
 }
 
+/// How often a resource syncs in the background. There is no `immediate` case: a resource without
+/// a configured frequency syncs immediately, as it did before this setting existed.
 @_spi(VitalSDKInternals)
 public enum BackgroundSyncFrequency: String, Codable, Sendable {
   case hourly
