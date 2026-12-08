@@ -315,7 +315,7 @@ struct HistoricalWindowMode: SyncMode {
     storage.clearHistoricalCursors(for: resource)
 
     if window.completed {
-      client.markHistoricalStageDone(for: resource)
+      storage.markHistoricalStageDone(for: resource)
     }
 
     return window.completed

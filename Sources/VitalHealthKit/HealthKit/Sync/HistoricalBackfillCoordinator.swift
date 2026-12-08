@@ -232,7 +232,7 @@ final class HistoricalBackfillCoordinator {
           }
 
           storage.clearHistoricalBackfill(for: resource)
-          client.markHistoricalStageDone(for: resource)
+          storage.markHistoricalStageDone(for: resource)
 
           let description = resource.wrapped.logDescription
           VitalLogger.healthKit.info(
@@ -261,7 +261,7 @@ final class HistoricalBackfillCoordinator {
         }
 
         if saved?.completed == true {
-          client.markHistoricalStageDone(for: resource)
+          storage.markHistoricalStageDone(for: resource)
         } else if needsNewHistoricalDomain(saved, candidate: candidate) {
           // Save the domain first so an interrupted reset repeats the window.
           try storage.setHistoricalBackfill(candidate, for: resource)

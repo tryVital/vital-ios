@@ -653,14 +653,6 @@ extension VitalHealthKitClient {
     }
   }
 
-  func markHistoricalStageDone(for resource: RemappedVitalResource) {
-    let wasDone = storage.historicalStageDone(for: resource)
-    storage.markHistoricalStageDone(for: resource)
-    if !wasDone {
-      scheduleBackgroundDeliveryRefresh()
-    }
-  }
-
   private func scheduleBackgroundDeliveryRefresh() {
     scope.task(priority: .high) { @MainActor in
       try await self.backgroundDeliveryRegistration.acquire()
@@ -684,8 +676,7 @@ extension VitalHealthKitClient {
     let resources = VitalHealthKitStore.sampleTypeToVitalResource(type: sampleType)
       .map(VitalHealthKitStore.remapResource)
       .filter(activeResources.contains)
-    // A shared sample type must keep delivering promptly for each resource it feeds.
-    guard !resources.isEmpty, resources.allSatisfy(storage.historicalStageDone(for:)) else {
+    guard !resources.isEmpty else {
       return .immediate
     }
 

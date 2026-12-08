@@ -73,33 +73,12 @@ final class BackgroundDeliveryTests: XCTestCase {
     )
   }
 
-  func testSharedSampleTypeWaitsForBothHistoricalStages() {
-    let storage = VitalHealthKitStorage(storage: .debug)
-    let client = VitalHealthKitClient(store: .debug, storage: storage, vitalClient: .debug)
-    let type = HKQuantityType.quantityType(forIdentifier: .basalBodyTemperature)!
-    let temperature = VitalHealthKitStore.remapResource(.basalBodyTemperature)
-    let cycle = VitalHealthKitStore.remapResource(.menstrualCycle)
-    let configured = BackgroundSyncFrequencies([.basalBodyTemperature: .daily, .menstrualCycle: .daily])
-    storage.markHistoricalStageDone(for: temperature)
-
-    XCTAssertEqual(client.desiredBackgroundDeliveryFrequency(
-      for: type, activeResources: [temperature, cycle], configuredFrequencies: configured
-    ), .immediate)
-
-    storage.markHistoricalStageDone(for: cycle)
-    XCTAssertEqual(client.desiredBackgroundDeliveryFrequency(
-      for: type, activeResources: [temperature, cycle], configuredFrequencies: configured
-    ), .daily)
-  }
-
   func testSharedSampleTypeUsesMostFrequentResource() {
     let storage = VitalHealthKitStorage(storage: .debug)
     let client = VitalHealthKitClient(store: .debug, storage: storage, vitalClient: .debug)
     let type = HKQuantityType.quantityType(forIdentifier: .basalBodyTemperature)!
     let temperature = VitalHealthKitStore.remapResource(.basalBodyTemperature)
     let cycle = VitalHealthKitStore.remapResource(.menstrualCycle)
-    storage.markHistoricalStageDone(for: temperature)
-    storage.markHistoricalStageDone(for: cycle)
 
     // An unconfigured resource is not throttled, so the shared type stays immediate.
     XCTAssertEqual(client.desiredBackgroundDeliveryFrequency(
@@ -119,18 +98,13 @@ final class BackgroundDeliveryTests: XCTestCase {
     ), .daily)
   }
 
-  func testDesiredFrequencyDependsOnHistoricalStageAndResourceEntry() {
+  func testDesiredFrequencyDependsOnResourceEntry() {
     let storage = VitalHealthKitStorage(storage: .debug)
     let client = VitalHealthKitClient(store: .debug, storage: storage, vitalClient: .debug)
     let type = HKQuantityType.quantityType(forIdentifier: .heartRate)!
     let resource = VitalHealthKitStore.remapResource(.vitals(.heartRate))
     let configured = BackgroundSyncFrequencies([.heartrate: .daily])
 
-    XCTAssertEqual(client.desiredBackgroundDeliveryFrequency(
-      for: type, activeResources: [resource], configuredFrequencies: configured
-    ), .immediate)
-
-    storage.markHistoricalStageDone(for: resource)
     XCTAssertEqual(client.desiredBackgroundDeliveryFrequency(
       for: type, activeResources: [resource], configuredFrequencies: configured
     ), .daily)
@@ -151,10 +125,7 @@ final class BackgroundDeliveryTests: XCTestCase {
 
     let heartRate = HKQuantityType.quantityType(forIdentifier: .heartRate)!
     let glucose = HKQuantityType.quantityType(forIdentifier: .bloodGlucose)!
-    let heartRateResource = VitalHealthKitStore.remapResource(.vitals(.heartRate))
-    let glucoseResource = VitalHealthKitStore.remapResource(.vitals(.glucose))
     let storage = VitalHealthKitStorage(storage: .debug)
-    storage.markHistoricalStageDone(for: heartRateResource)
     try storage.setLocalSyncState(LocalSyncState(
       status: .active, historicalStageAnchor: Date(), defaultDaysToBackfill: 90,
       teamDataPullPreferences: nil, ingestionStart: .distantPast, ingestionEnd: nil,
@@ -213,22 +184,17 @@ final class BackgroundDeliveryTests: XCTestCase {
     _ = try await client.getLocalSyncState(forceRemoteCheck: true)
     await waitForAppliedFrequencies(storage, [
       heartRate.identifier: HKUpdateFrequency.daily.rawValue,
-      glucose.identifier: HKUpdateFrequency.immediate.rawValue,
-    ]) { events.count >= 2 }
-    XCTAssertEqual(events, [
-      .disabled(heartRate.identifier), .enabled(heartRate.identifier, .daily),
-    ])
-    XCTAssertEqual(queriesExecuted, initialQueryCount)
-    events.removeAll()
-
-    client.markHistoricalStageDone(for: glucoseResource)
-    await waitForAppliedFrequencies(storage, [
-      heartRate.identifier: HKUpdateFrequency.daily.rawValue,
       glucose.identifier: HKUpdateFrequency.daily.rawValue,
-    ]) { events.count >= 2 }
-    XCTAssertEqual(events, [
-      .disabled(glucose.identifier), .enabled(glucose.identifier, .daily),
-    ])
+    ]) { events.count >= 4 }
+    // Each type is disabled before it is re-enabled at its new frequency.
+    for type in [heartRate, glucose] {
+      let disabled = events.firstIndex(of: .disabled(type.identifier))
+      let enabled = events.firstIndex(of: .enabled(type.identifier, .daily))
+      XCTAssertNotNil(disabled)
+      XCTAssertNotNil(enabled)
+      XCTAssertLessThan(disabled ?? .max, enabled ?? .min)
+    }
+    XCTAssertEqual(events.count, 4)
     XCTAssertEqual(queriesExecuted, initialQueryCount)
 
     await client.resetAutoSync()
