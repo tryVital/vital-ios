@@ -1407,7 +1407,7 @@ extension VitalHealthKitClient {
       reportingInterval: backendState.reportingInterval ?? previousState?.reportingInterval,
       params: backendState.healthKitParams ?? UserSDKHealthKitParams.default,
       sampleQueryHistory: previousState?.sampleQueryHistory ?? true,
-      backgroundSyncFrequencies: backendState.backgroundSyncFrequencies
+      backgroundSyncFrequencies: backendState.backgroundSyncFrequency ?? BackgroundSyncFrequencies()
     )
 
     try storage.setLocalSyncState(state)

@@ -40,7 +40,7 @@ final class BackgroundDeliveryTests: XCTestCase {
     for (json, expected) in cases {
       let response = try decoder.decode(UserSDKSyncStateResponse.self, from: Data(json.utf8))
       XCTAssertEqual(response.status, .active, json)
-      XCTAssertEqual(response.backgroundSyncFrequencies.values, expected, json)
+      XCTAssertEqual(response.backgroundSyncFrequency?.values ?? [:], expected, json)
     }
   }
 

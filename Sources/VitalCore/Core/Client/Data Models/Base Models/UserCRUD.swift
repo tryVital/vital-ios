@@ -183,17 +183,7 @@ public struct UserSDKSyncStateResponse: Decodable {
   public var pullPreferences: TeamDataPullPreferences? = nil
   public var reportingInterval: Double?
   public var healthKitParams: UserSDKHealthKitParams? = nil
-  private let backgroundSyncFrequencyValue: BackgroundSyncFrequencies?
-
-  public var backgroundSyncFrequencies: BackgroundSyncFrequencies {
-    backgroundSyncFrequencyValue ?? BackgroundSyncFrequencies()
-  }
-
-  private enum CodingKeys: String, CodingKey {
-    case status, ingestionStart, requestStartDate, requestEndDate, perDeviceActivityTs
-    case expiresIn, pullPreferences, reportingInterval, healthKitParams
-    case backgroundSyncFrequencyValue = "backgroundSyncFrequency"
-  }
+  public var backgroundSyncFrequency: BackgroundSyncFrequencies? = nil
 }
 
 public enum Stage: String, Encodable {
