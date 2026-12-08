@@ -92,7 +92,7 @@ public enum PermissionOutcome: Equatable, Sendable {
   private var backgroundDeliveryTask: BackgroundDeliveryTask? = nil
   /// Sample types registered for background delivery in this process run. Each type is
   /// re-registered once per run, since registrations may not survive a relaunch.
-  private var backgroundDeliveryRegisteredThisRun: Set<String> = []
+  @MainActor private var backgroundDeliveryRegisteredThisRun: Set<String> = []
   let backgroundDeliveryEnablement = BackgroundDeliveryEnablement()
 
   private var cancellables: Set<AnyCancellable> = []
