@@ -71,6 +71,16 @@ class VitalHealthKitStorage: AnchorStorage {
     }
   }
 
+  /// Reads the backfill for display only. Unlike `historicalBackfill(for:)`, it leaves
+  /// undecodable state for sync to clear.
+  func peekHistoricalBackfill(for backfillType: BackfillType) -> HistoricalBackfill? {
+    guard let data = storage.read("history-state/\(backfillType.rawValue)") else {
+      return nil
+    }
+
+    return try? JSONDecoder().decode(HistoricalBackfill.self, from: data)
+  }
+
   func setHistoricalBackfill(_ backfill: HistoricalBackfill, for resource: RemappedVitalResource) throws {
     storage.store(try JSONEncoder().encode(backfill), "history-state/\(resource.wrapped.backfillType.rawValue)")
   }

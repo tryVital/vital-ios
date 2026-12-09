@@ -21,6 +21,25 @@ final class BackgroundDeliveryEnablementTests: XCTestCase {
     XCTAssertEqual(enablement.failures, [])
   }
 
+  func testStatesFollowTheLatestAttempt() {
+    let enablement = BackgroundDeliveryEnablement()
+
+    let stepCountAttempt = enablement.beginAttempt(for: stepCount)
+    let heartRateAttempt = enablement.beginAttempt(for: heartRate)
+    XCTAssertEqual(enablement.states, [stepCount: .enabling, heartRate: .enabling])
+
+    enablement.recordResult(succeeded: true, for: stepCount, attemptID: stepCountAttempt)
+    enablement.recordResult(succeeded: false, for: heartRate, attemptID: heartRateAttempt)
+    XCTAssertEqual(enablement.states, [stepCount: .enabled, heartRate: .failed])
+
+    let retry = enablement.beginAttempt(for: heartRate)
+    enablement.recordResult(succeeded: true, for: heartRate, attemptID: retry)
+    XCTAssertEqual(enablement.states, [stepCount: .enabled, heartRate: .enabled])
+
+    enablement.reset()
+    XCTAssertEqual(enablement.states, [:])
+  }
+
   func testStaleResultIsIgnored() {
     let enablement = BackgroundDeliveryEnablement()
 

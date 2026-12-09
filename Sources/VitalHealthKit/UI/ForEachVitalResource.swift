@@ -1,3 +1,4 @@
+import HealthKit
 import SwiftUI
 import VitalCore
 
@@ -45,6 +46,7 @@ private let durationFormatter = {
 /// ```
 public struct ForEachVitalResource: View {
   @State var items: [(key: BackfillType, value: SyncProgress.Resource)] = []
+  @State var backfills: [BackfillType: HistoricalBackfill] = [:]
   @State var nextSchedule: Date? = nil
 
   public init() {}
@@ -72,9 +74,11 @@ public struct ForEachVitalResource: View {
                 .font(Font.subheadline)
             }
 
-            if let history = resource.latestHistoricalSync {
+            let historicalState = HistoricalState(backfill: backfills[key], latestSync: resource.latestHistoricalSync)
+
+            if let history = resource.latestHistoricalSync, historicalState.isOngoing {
               HStack(spacing: 4) {
-                icon(for: history.lastStatus)
+                icon(for: history.lastStatus, in: .historical)
                   .frame(width: 14, height: 14)
                 Text(verbatim: "History: \(String(describing: history.lastStatus))")
               }
@@ -104,6 +108,14 @@ public struct ForEachVitalResource: View {
     ) { progress in
       self.items = progress.backfillTypes
         .sorted(by: { $0.key.rawValue.compare($1.key.rawValue) == .orderedAscending })
+
+      let storage = VitalHealthKitClient.shared.storage
+      var backfills: [BackfillType: HistoricalBackfill] = [:]
+      for backfillType in progress.backfillTypes.keys {
+        backfills[backfillType] = storage.peekHistoricalBackfill(for: backfillType)
+      }
+      self.backfills = backfills
+
       self.nextSchedule = SyncProgressReporter.shared.nextSchedule()
     }
 
@@ -251,56 +263,64 @@ public struct HealthSDKStateView: View {
 }
 
 
-private struct ResourceProgressDetailView: View {
+private enum SyncFeedLane {
+  case daily
+  case historical
 
-  struct ItemSection: Identifiable {
-    let id: String
-    let items: [SyncProgress.Sync]
-  }
-
-  enum Lane: String, CaseIterable, Identifiable {
-    case daily = "Daily"
-    case historical = "Historical"
-
-    var id: String { rawValue }
-
-    func contains(_ sync: SyncProgress.Sync) -> Bool {
-      switch self {
-      case .daily:
-        return !sync.tags.contains(.historicalStage)
-      case .historical:
-        return sync.tags.contains(.historicalStage)
-      }
+  var title: String {
+    switch self {
+    case .daily:
+      return "Daily"
+    case .historical:
+      return "Historical"
     }
   }
 
+  func contains(_ sync: SyncProgress.Sync) -> Bool {
+    switch self {
+    case .daily:
+      return !sync.tags.contains(.historicalStage)
+    case .historical:
+      return sync.tags.contains(.historicalStage)
+    }
+  }
+}
+
+private struct ResourceProgressDetailView: View {
   let key: BackfillType
   @Binding var resource: SyncProgress.Resource
-  @State var lane = Lane.daily
 
-  var sections: [ItemSection] {
-    let calendar = GregorianCalendar(timeZone: .current)
-    let syncs = resource.syncs.filter(lane.contains)
-    let groups = Dictionary(grouping: syncs) { calendar.floatingDate(of: $0.start) }
-    let sortedGroups = groups.sorted(by: { $0.key > $1.key })
-
-    return sortedGroups.map { date, items in
-      ItemSection(
-        id: dateFormatter.string(from: calendar.startOfDay(date)),
-        items: items.reversed()
-      )
-    }
+  var backfill: HistoricalBackfill? {
+    VitalHealthKitClient.shared.storage.peekHistoricalBackfill(for: key)
   }
 
   var body: some View {
     List {
       Section {
-        Picker("Lane", selection: $lane) {
-          ForEach(Lane.allCases) { lane in
-            Text(lane.rawValue).tag(lane)
-          }
+        NavigationLink {
+          ResourceSyncFeedView(key: key, lane: .daily, resource: $resource)
+
+        } label: {
+          DailyCardView(
+            latestSync: resource.syncs.last(where: SyncFeedLane.daily.contains),
+            isBackgroundDeliveryConfigured: VitalHealthKitClient.shared.backgroundDeliveryEnabled.value == true,
+            backgroundDeliveryStates: VitalHealthKitClient.shared.backgroundDeliveryStates(for: key)
+          )
         }
-        .pickerStyle(.segmented)
+        .isDetailLink(false)
+      }
+
+      Section {
+        NavigationLink {
+          ResourceSyncFeedView(key: key, lane: .historical, resource: $resource)
+
+        } label: {
+          HistoricalCardView(
+            latestSync: resource.latestHistoricalSync,
+            backfill: backfill
+          )
+        }
+        .isDetailLink(false)
       }
 
       Section {
@@ -326,7 +346,140 @@ private struct ResourceProgressDetailView: View {
           Text("\(resource.dataCount)")
         }
       }
+    }
+    .navigationTitle(Text(key.rawValue))
+  }
+}
 
+private struct DailyCardView: View {
+  let latestSync: SyncProgress.Sync?
+  let isBackgroundDeliveryConfigured: Bool
+  let backgroundDeliveryStates: [HKSampleType: BackgroundDeliveryEnablement.State]
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 4) {
+      HStack(alignment: .center) {
+        if let latestSync {
+          icon(for: latestSync.lastStatus)
+            .frame(width: 22, height: 22)
+        }
+
+        Text("Daily")
+          .font(Font.headline)
+
+        Spacer()
+
+        if let latestSync {
+          let timestamp = latestSync.statuses.last?.timestamp ?? latestSync.start
+
+          VStack(alignment: .trailing) {
+            Text(verbatim: timeFormatter.string(from: timestamp))
+            Text(verbatim: dateFormatter.string(from: timestamp))
+              .foregroundColor(Color.secondary)
+              .font(Font.subheadline)
+          }
+        }
+      }
+
+      if let latestSync {
+        Text(verbatim: String(describing: latestSync.lastStatus))
+          .foregroundColor(Color.secondary)
+          .font(Font.subheadline)
+      } else {
+        Text("No syncs yet")
+          .foregroundColor(Color.secondary)
+          .font(Font.subheadline)
+      }
+
+      BackgroundDeliveryStatusView(
+        isConfigured: isBackgroundDeliveryConfigured,
+        states: backgroundDeliveryStates
+      )
+    }
+  }
+}
+
+private struct HistoricalCardView: View {
+  let latestSync: SyncProgress.Sync?
+  let backfill: HistoricalBackfill?
+
+  var body: some View {
+    let state = HistoricalState(backfill: backfill, latestSync: latestSync)
+
+    VStack(alignment: .leading, spacing: 4) {
+      HStack(alignment: .center) {
+        if let latestSync, state.isOngoing {
+          icon(for: latestSync.lastStatus, in: .historical)
+            .frame(width: 22, height: 22)
+        }
+
+        Text("Historical")
+          .font(Font.headline)
+
+        Spacer()
+
+        Text(verbatim: state.title)
+          .foregroundColor(Color.secondary)
+      }
+
+      if let backfill {
+        if !backfill.completed {
+          Text(verbatim: "Window: \(dayRange(backfill.windowStart, backfill.windowEnd))")
+            .foregroundColor(Color.secondary)
+            .font(Font.footnote)
+        }
+
+        Text(verbatim: "Range: \(dayRange(backfill.historyStart, backfill.historyEnd))")
+          .foregroundColor(Color.secondary)
+          .font(Font.footnote)
+
+        if backfill.failedAttempts > 0 {
+          Text(verbatim: "Failed attempts: \(backfill.failedAttempts)")
+            .foregroundColor(Color.secondary)
+            .font(Font.footnote)
+        }
+
+        if let failure = backfill.skippedFailure {
+          Text(verbatim: "Skipped: \(failure.errorType) - \(failure.errorDetails)")
+            .foregroundColor(Color.secondary)
+            .font(Font.footnote)
+        }
+      }
+    }
+  }
+
+  private func dayRange(_ start: Date, _ end: Date) -> String {
+    "\(dateFormatter.string(from: start)) - \(dateFormatter.string(from: end))"
+  }
+}
+
+private struct ResourceSyncFeedView: View {
+
+  struct ItemSection: Identifiable {
+    let id: String
+    let items: [SyncProgress.Sync]
+  }
+
+  let key: BackfillType
+  let lane: SyncFeedLane
+  @Binding var resource: SyncProgress.Resource
+
+  var sections: [ItemSection] {
+    let calendar = GregorianCalendar(timeZone: .current)
+    let syncs = resource.syncs.filter(lane.contains)
+    let groups = Dictionary(grouping: syncs) { calendar.floatingDate(of: $0.start) }
+    let sortedGroups = groups.sorted(by: { $0.key > $1.key })
+
+    return sortedGroups.map { date, items in
+      ItemSection(
+        id: dateFormatter.string(from: calendar.startOfDay(date)),
+        items: items.reversed()
+      )
+    }
+  }
+
+  var body: some View {
+    List {
       ForEach(sections) { section in
         Section(header: Text(verbatim: section.id)) {
           ForEach(section.items) { sync in
@@ -362,7 +515,7 @@ private struct ResourceProgressDetailView: View {
 
             } label: {
               HStack(alignment: .center) {
-                icon(for: sync.lastStatus)
+                icon(for: sync.lastStatus, in: lane)
                   .frame(width: 22, height: 22)
 
                 VStack(alignment: .leading) {
@@ -390,7 +543,101 @@ private struct ResourceProgressDetailView: View {
         }
       }
     }
-    .navigationTitle(Text(key.rawValue))
+    .navigationTitle(Text(verbatim: "\(key.rawValue): \(lane.title)"))
+  }
+}
+
+/// The state of a resource's historical backfill as a whole, across all its windows.
+private enum HistoricalState {
+  case notStarted
+  case inProgress
+  case errored
+  case completed
+
+  init(backfill: HistoricalBackfill?, latestSync: SyncProgress.Sync?) {
+    let hasFailures = (backfill?.failedAttempts ?? 0) > 0 || backfill?.skippedFailure != nil
+
+    if latestSync?.lastStatus == .error || hasFailures {
+      self = .errored
+    } else if backfill?.completed == true {
+      self = .completed
+    } else if backfill == nil && latestSync == nil {
+      self = .notStarted
+    } else {
+      self = .inProgress
+    }
+  }
+
+  var isOngoing: Bool {
+    switch self {
+    case .inProgress, .errored:
+      return true
+    case .notStarted, .completed:
+      return false
+    }
+  }
+
+  var title: String {
+    switch self {
+    case .notStarted:
+      return "Not Started"
+    case .inProgress:
+      return "In Progress"
+    case .errored:
+      return "Error"
+    case .completed:
+      return "Completed"
+    }
+  }
+}
+
+private struct BackgroundDeliveryStatusView: View {
+  let isConfigured: Bool
+  let states: [HKSampleType: BackgroundDeliveryEnablement.State]
+
+  var body: some View {
+    VStack(alignment: .leading) {
+      Text(verbatim: "Background delivery: \(title)")
+        .foregroundColor(Color.secondary)
+        .font(Font.footnote)
+
+      ForEach(sampleTypes(in: .failed), id: \.self) { sampleType in
+        Text(verbatim: "Failed: \(sampleType.shortenedIdentifier)")
+          .foregroundColor(Color.secondary)
+          .font(Font.footnote)
+      }
+
+      ForEach(sampleTypes(in: .enabling), id: \.self) { sampleType in
+        Text(verbatim: "Enabling: \(sampleType.shortenedIdentifier)")
+          .foregroundColor(Color.secondary)
+          .font(Font.footnote)
+      }
+    }
+  }
+
+  private var title: String {
+    if !isConfigured {
+      return "Not Configured"
+    }
+
+    if states.isEmpty {
+      return "Not Observed"
+    }
+
+    let enabledCount = sampleTypes(in: .enabled).count
+
+    if enabledCount == states.count {
+      return "Enabled"
+    }
+
+    return "Enabled for \(enabledCount) of \(states.count)"
+  }
+
+  private func sampleTypes(in state: BackgroundDeliveryEnablement.State) -> [HKSampleType] {
+    states
+      .filter { $0.value == state }
+      .map(\.key)
+      .sorted { $0.shortenedIdentifier < $1.shortenedIdentifier }
   }
 }
 
@@ -430,9 +677,15 @@ private struct ResourceSystemEventView: View {
   }
 }
 
+/// A historical backfill logs all its windows to one sync, which is only marked completed after
+/// the final window. Between windows, it stays at `uploadedChunk`, so that must not read as running.
 @ViewBuilder
-private func icon(for status: SyncProgress.SyncStatus) -> some View {
+private func icon(for status: SyncProgress.SyncStatus, in lane: SyncFeedLane = .daily) -> some View {
   switch status {
+  case .uploadedChunk where lane == .historical:
+    Image(systemName: "checkmark.square.fill")
+      .foregroundColor(Color.gray)
+      .accessibilityLabel(Text("Chunk Uploaded"))
   case .completed:
     Image(systemName: "checkmark.square.fill")
       .foregroundColor(Color.green)

@@ -747,6 +747,22 @@ extension VitalHealthKitClient {
     enableBackgroundDelivery(for: failedSampleTypes)
   }
 
+  /// The background delivery state of the sample types observed for the backfill type, for display.
+  ///
+  /// Empty if background delivery is not configured, or no observed sample type feeds the backfill type.
+  func backgroundDeliveryStates(
+    for backfillType: BackfillType
+  ) -> [HKSampleType: BackgroundDeliveryEnablement.State] {
+    guard backgroundDeliveryEnabled.value == true else {
+      return [:]
+    }
+
+    return backgroundDeliveryEnablement.states.filter { sampleType, _ in
+      let resources = VitalHealthKitStore.sampleTypeToVitalResource(type: sampleType)
+      return resources.contains { $0.backfillType == backfillType }
+    }
+  }
+
   // We can only register handlers once, and this must happen before the app finishes launching.
   func registerProcessingTaskHandlers() {
     let scheduler = BGTaskScheduler.shared
