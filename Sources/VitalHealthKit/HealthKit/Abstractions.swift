@@ -81,7 +81,8 @@ struct VitalHealthKitStore {
   var readResource: (RemappedVitalResource, SyncInstruction, AnchorStorage, ReadOptions) async throws -> (ProcessedResourceData?, [StoredAnchor])
 
   var enableBackgroundDelivery: (HKObjectType, HKUpdateFrequency, @escaping (Bool, Error?) -> Void) -> Void
-  var disableBackgroundDelivery: () async -> Void
+  var disableBackgroundDelivery: (HKObjectType, @escaping (Bool, Error?) -> Void) -> Void
+  var disableAllBackgroundDelivery: () async -> Void
   
   var execute: (HKObserverQuery) -> Void
   var stop: (HKObserverQuery) -> Void
@@ -460,7 +461,9 @@ extension VitalHealthKitStore {
       )
     } enableBackgroundDelivery: { (type, frequency, completion) in
       store.enableBackgroundDelivery(for: type, frequency: frequency, withCompletion: completion)
-    } disableBackgroundDelivery: {
+    } disableBackgroundDelivery: { type, completion in
+      store.disableBackgroundDelivery(for: type, withCompletion: completion)
+    } disableAllBackgroundDelivery: {
       try? await store.disableAllBackgroundDelivery()
     } execute: { query in
       store.execute(query)
@@ -484,9 +487,11 @@ extension VitalHealthKitStore {
       return
     } readResource: { _,_,_, _  in
       return (ProcessedResourceData.timeSeries(.glucose([])), [])
-    } enableBackgroundDelivery: { _, _, _ in
-      return
-    } disableBackgroundDelivery: {
+    } enableBackgroundDelivery: { _, _, completion in
+      completion(true, nil)
+    } disableBackgroundDelivery: { _, completion in
+      completion(true, nil)
+    } disableAllBackgroundDelivery: {
       return
     } execute: { _ in
       return

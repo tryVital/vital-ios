@@ -72,6 +72,8 @@ extension VitalHealthKitClient {
 
       // Recorded before registering, so that the handler finds it.
       resourcesDeferredUntilUnlock.insert(remappedResource)
+      // Sync progress is stored without file protection, so it can be recorded before first unlock.
+      progressStore.recordSystem(CollectionOfOne(remappedResource), .syncDeferredUntilFirstUnlock)
 
       let isAvailable = protectedData.isAvailable(orOnceAvailable: { [weak self] in
         self?.syncDeferredResources()

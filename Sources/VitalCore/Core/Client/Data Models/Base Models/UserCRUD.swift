@@ -124,6 +124,57 @@ public struct UserSDKHealthKitParams: Codable {
   }
 }
 
+/// How often a resource syncs in the background. There is no `immediate` case: a resource without
+/// a configured frequency syncs immediately, as it did before this setting existed, unless it
+/// shares a HealthKit sample type with a configured resource, e.g., `steps` with `activity`.
+@_spi(VitalSDKInternals)
+public enum BackgroundSyncFrequency: String, Codable, Sendable {
+  case hourly
+  case daily
+}
+
+/// Background sync frequencies keyed by backend resource slug (`BackfillType`).
+/// A resource without an entry is not throttled.
+///
+/// Decoding never fails: a non-object decodes as empty, and entries with unrecognized values are
+/// dropped. Unrecognized resource keys are kept but never match a resource.
+@_spi(VitalSDKInternals)
+public struct BackgroundSyncFrequencies: Codable, Equatable, Sendable {
+  public var values: [BackfillType: BackgroundSyncFrequency]
+
+  public init(_ values: [BackfillType: BackgroundSyncFrequency] = [:]) {
+    self.values = values
+  }
+
+  public subscript(backfillType: BackfillType) -> BackgroundSyncFrequency? {
+    values[backfillType]
+  }
+
+  public init(from decoder: Decoder) throws {
+    // `[String: _]` keeps its keys verbatim even under `convertFromSnakeCase`.
+    let entries = (try? decoder.singleValueContainer().decode([String: LenientFrequency].self)) ?? [:]
+    self.values = Dictionary(
+      uniqueKeysWithValues: entries.compactMap { key, entry in
+        entry.value.map { (BackfillType(rawValue: key), $0) }
+      }
+    )
+  }
+
+  public func encode(to encoder: Encoder) throws {
+    var container = encoder.singleValueContainer()
+    try container.encode(Dictionary(uniqueKeysWithValues: values.map { ($0.key.rawValue, $0.value.rawValue) }))
+  }
+
+  private struct LenientFrequency: Decodable {
+    let value: BackgroundSyncFrequency?
+
+    init(from decoder: Decoder) throws {
+      value = (try? decoder.singleValueContainer().decode(String.self))
+        .flatMap(BackgroundSyncFrequency.init(rawValue:))
+    }
+  }
+}
+
 @_spi(VitalSDKInternals)
 public struct UserSDKSyncStateResponse: Decodable {
   public let status: Status
@@ -135,6 +186,7 @@ public struct UserSDKSyncStateResponse: Decodable {
   public var pullPreferences: TeamDataPullPreferences? = nil
   public var reportingInterval: Double?
   public var healthKitParams: UserSDKHealthKitParams? = nil
+  public var backgroundSyncFrequency: BackgroundSyncFrequencies? = nil
 }
 
 public enum Stage: String, Encodable {

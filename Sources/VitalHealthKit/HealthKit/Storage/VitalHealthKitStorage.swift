@@ -26,6 +26,7 @@ struct AnchorStorageOverlay: AnchorStorage {
 class VitalHealthKitStorage: AnchorStorage {
 
   private static let localSyncState = "local_sync_state"
+  private static let appliedBackgroundDeliveryFrequencies = "applied_background_delivery_frequencies"
 
   private let anchorPrefix = "vital_anchor_"
   private let anchorsPrefix = "vital_anchors_"
@@ -223,6 +224,18 @@ class VitalHealthKitStorage: AnchorStorage {
     let encoder = JSONEncoder()
     encoder.dateEncodingStrategy = .iso8601
     storage.store(try encoder.encode(newValue), Self.localSyncState)
+  }
+
+  var appliedBackgroundDeliveryFrequencies: [String: HKUpdateFrequency.RawValue] {
+    get {
+      guard let data = storage.read(Self.appliedBackgroundDeliveryFrequencies) else { return [:] }
+      return (try? JSONDecoder().decode([String: HKUpdateFrequency.RawValue].self, from: data)) ?? [:]
+    }
+    set {
+      if let data = try? JSONEncoder().encode(newValue) {
+        storage.store(data, Self.appliedBackgroundDeliveryFrequencies)
+      }
+    }
   }
 
   func remove(key: String) {

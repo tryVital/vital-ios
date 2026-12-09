@@ -68,7 +68,19 @@ final class BackgroundDeliveryEnablement: @unchecked Sendable {
     }
   }
 
-  /// Forgets all attempts, e.g., when the observed sample types are reconfigured or on sign-out.
+  /// Forgets the sample types no longer observed. Their attempts in flight become stale.
+  ///
+  /// The sample types still observed keep their state, since they are not registered again
+  /// while their registration from earlier in this run holds.
+  func retain(only sampleTypes: Set<HKSampleType>) {
+    lock.withLock {
+      latestAttemptIDs = latestAttemptIDs.filter { sampleTypes.contains($0.key) }
+      failedSampleTypes.formIntersection(sampleTypes)
+      enabledSampleTypes.formIntersection(sampleTypes)
+    }
+  }
+
+  /// Forgets all attempts, e.g., on sign-out.
   func reset() {
     lock.withLock {
       latestAttemptIDs.removeAll()

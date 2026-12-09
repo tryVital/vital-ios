@@ -14,6 +14,9 @@ final class ProtectedDataGateTests: XCTestCase {
   }
 
   func testSyncIsDeferredBeforeFirstUnlock() async {
+    SyncProgressStore.shared.clear()
+    defer { SyncProgressStore.shared.clear() }
+
     let client = VitalHealthKitClient(configuration: .init(value: .init()), store: .debug, storage: .init(storage: .debug))
     client.protectedData = makeTracker()
     available.value = false
@@ -22,6 +25,10 @@ final class ProtectedDataGateTests: XCTestCase {
     await client.sync(activity, [])
 
     XCTAssertEqual(client.resourcesDeferredUntilUnlock.drain(), [activity])
+
+    // Recorded, so that the reported sync progress shows why no sync followed the callout.
+    let events = SyncProgressStore.shared.get().backfillTypes[.activity]?.systemEvents ?? []
+    XCTAssertEqual(events.map(\.type), [.syncDeferredUntilFirstUnlock])
   }
 
   func testLocalSyncStateIsNotCreatedBeforeFirstUnlock() async {
