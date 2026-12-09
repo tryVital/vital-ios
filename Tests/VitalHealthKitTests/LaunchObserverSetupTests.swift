@@ -61,6 +61,40 @@ final class LaunchObserverSetupTests: XCTestCase {
   }
 
   @MainActor
+  func testFailuresAtLaunchAreRetriedBeforeAnAuthorizationCheckSucceeds() async {
+    let observedTypes = ObservedSampleTypesStore(gistStorage: VitalGistStorage(directoryURL: gistDirectory))
+    observedTypes.set([stepCount.identifier, heartRate.identifier])
+    let storage = VitalHealthKitStorage(storage: .debug)
+    storage.appliedBackgroundDeliveryFrequencies = [stepCount.identifier: HKUpdateFrequency.hourly.rawValue]
+
+    let attempts = LaunchAttempts()
+    var store = VitalHealthKitStore.debug
+    store.execute = { _ in }
+    // The authorization check fails, so frequencies cannot be worked out from the sync state.
+    store.authorizationState = { _ in throw CancellationError() }
+    store.enableBackgroundDelivery = { type, frequency, completion in
+      completion(attempts.attempt(type, frequency, failingOnce: self.stepCount), nil)
+    }
+    let client = VitalHealthKitClient(
+      configuration: .init(),
+      store: store,
+      storage: storage,
+      configurationStore: HealthConfigurationStore(gistStorage: VitalGistStorage(directoryURL: gistDirectory)),
+      observedSampleTypesStore: observedTypes
+    )
+
+    client.setConfiguration(configuration: .init(backgroundDeliveryEnabled: true))
+    await waitUntil { client.backgroundDeliveryEnablement.failures == [self.stepCount] }
+
+    client.retryFailedBackgroundDeliveryEnablement()
+    await waitUntil { client.backgroundDeliveryEnablement.failures.isEmpty }
+
+    // Only the failed type is retried, at the frequency applied before.
+    XCTAssertEqual(attempts.frequencies(for: stepCount), [.hourly, .hourly])
+    XCTAssertEqual(attempts.frequencies(for: heartRate), [.immediate])
+  }
+
+  @MainActor
   func testAuthorizationCheckRecordsTypesForNextLaunch() async {
     let observedTypes = ObservedSampleTypesStore(gistStorage: VitalGistStorage(directoryURL: gistDirectory))
     let recorder = StoreRecorder()
@@ -191,4 +225,20 @@ private final class StoreRecorder: @unchecked Sendable {
   func recordStop() { lock.withLock { stops += 1 } }
   func recordAuthorizationCheck() { lock.withLock { checks += 1 } }
   func recordEnabled(_ type: HKObjectType) { lock.withLock { _ = enabled.insert(type.identifier) } }
+}
+
+private final class LaunchAttempts: @unchecked Sendable {
+  private let lock = NSLock()
+  private var attempts: [HKObjectType: [HKUpdateFrequency]] = [:]
+
+  func attempt(_ type: HKObjectType, _ frequency: HKUpdateFrequency, failingOnce: HKObjectType) -> Bool {
+    lock.withLock {
+      attempts[type, default: []].append(frequency)
+      return !(type == failingOnce && attempts[type]!.count == 1)
+    }
+  }
+
+  func frequencies(for type: HKObjectType) -> [HKUpdateFrequency] {
+    lock.withLock { attempts[type, default: []] }
+  }
 }

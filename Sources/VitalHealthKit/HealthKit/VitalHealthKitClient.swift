@@ -661,9 +661,17 @@ extension VitalHealthKitClient {
       // Before first unlock, sync state and applied frequencies read empty.
       guard
         self.protectedData.isAvailable,
-        let task = self.backgroundDeliveryTask,
-        let activeResources = task.activeResources
+        let task = self.backgroundDeliveryTask
       else { return }
+
+      guard let activeResources = task.activeResources else {
+        // Observers set up at launch, without a successful authorization check since. Their
+        // frequencies are unknown until then, so retry failures at the last applied frequency.
+        let failedSampleTypes = self.backgroundDeliveryEnablement.failures.intersection(task.sampleTypes)
+        self.enableBackgroundDeliveryAtAppliedFrequency(for: failedSampleTypes)
+        return
+      }
+
       await self.enableBackgroundDelivery(for: task.sampleTypes, activeResources: activeResources)
 
       // Sign-out clears sync progress after cancelling this task.
