@@ -139,11 +139,33 @@ public struct SyncProgress: Codable {
     }
   }
 
+  public enum BackgroundDeliveryFrequency: String, Codable {
+    case immediate
+    case hourly
+    case daily
+    case weekly
+  }
+
+  /// The HealthKit background delivery registration of a resource.
+  public struct BackgroundDelivery: Codable {
+    /// The most frequent frequency among the sample types that feed the resource, or `nil` if none
+    /// is registered. A delivery of any of them syncs the resource, so this is how often it can sync.
+    ///
+    /// A sample type that feeds several resources registers at the most frequent of their
+    /// configured frequencies, so this can be more frequent than the resource's own.
+    public let appliedFrequency: BackgroundDeliveryFrequency?
+
+    public let updatedAt: Date
+  }
+
   public struct Resource: Codable {
     public var syncs: [Sync] = []
     public var systemEvents: [Event<SystemEventType>] = []
     public var dataCount: Int = 0
     public var firstAsked: Date? = nil
+
+    /// `nil` until background delivery is registered for the resource.
+    public var backgroundDelivery: BackgroundDelivery? = nil
 
     /// The most recently updated sync of either lane.
     public var latestSync: Sync? {
@@ -314,6 +336,41 @@ final class SyncProgressStore {
           SyncProgress.Event(timestamp: now, type: eventType)
         )
       }
+    }
+  }
+
+  /// Replaces the background delivery registration of every resource. Resources without an entry
+  /// are no longer registered.
+  ///
+  /// A registration that has not changed keeps its `updatedAt`, and does not count as a change.
+  func recordBackgroundDelivery(_ deliveries: [BackfillType: SyncProgress.BackgroundDelivery]) {
+    lock.withLock {
+      var copy = state.value
+      var changed = false
+
+      for backfillType in Set(copy.backfillTypes.keys).union(deliveries.keys) {
+        let current = copy.backfillTypes[backfillType]?.backgroundDelivery
+        let new = deliveries[backfillType]
+
+        switch (current, new) {
+        case (nil, nil):
+          continue
+
+        case let (current?, new?) where current.appliedFrequency == new.appliedFrequency:
+          continue
+
+        default:
+          copy.backfillTypes[backfillType, default: SyncProgress.Resource()].backgroundDelivery = new
+          changed = true
+        }
+      }
+
+      guard changed else {
+        return
+      }
+
+      state.value = copy
+      hasChanges = true
     }
   }
 

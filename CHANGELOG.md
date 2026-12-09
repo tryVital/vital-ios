@@ -15,3 +15,4 @@
 - The Health SDK now cleans up the previous user's anchors and sync progress for sign-outs that happened before it was first used.
 - The Health SDK configuration is now stored outside the Keychain (it contains no secrets), so `VitalHealthKitClient.automaticConfiguration()` can set up HealthKit observers during app launch even when the app is launched in the background before the first device unlock. Previously, the Health SDK stayed unconfigured, without observers or background delivery, until the next launch. Existing configurations are migrated on the first launch with the Keychain accessible.
 - The Health SDK now retries enabling HealthKit background delivery for sample types that failed to enable, when the app enters the foreground or protected data becomes available.
+- `SyncProgress.Resource.backgroundDelivery` reports the HealthKit background delivery frequency the resource is registered at, or `nil` before it is registered.

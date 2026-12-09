@@ -665,7 +665,54 @@ extension VitalHealthKitClient {
         let activeResources = task.activeResources
       else { return }
       await self.enableBackgroundDelivery(for: task.sampleTypes, activeResources: activeResources)
+
+      // Sign-out clears sync progress after cancelling this task.
+      guard !Task.isCancelled else { return }
+      self.recordBackgroundDeliveryProgress(for: task.sampleTypes, activeResources: activeResources)
     }
+  }
+
+  /// Records the registration of each active resource in sync progress, which is reported to
+  /// the backend.
+  @MainActor
+  private func recordBackgroundDeliveryProgress(
+    for sampleTypes: Set<HKSampleType>,
+    activeResources: Set<RemappedVitalResource>
+  ) {
+    let appliedFrequencies = storage.appliedBackgroundDeliveryFrequencies
+    let enablementStates = backgroundDeliveryEnablement.states
+
+    var sampleTypesByBackfillType: [BackfillType: Set<HKSampleType>] = [:]
+    for sampleType in sampleTypes {
+      let resources = VitalHealthKitStore.sampleTypeToVitalResource(type: sampleType)
+        .map(VitalHealthKitStore.remapResource)
+        .filter(activeResources.contains)
+
+      for resource in resources {
+        sampleTypesByBackfillType[resource.wrapped.backfillType, default: []].insert(sampleType)
+      }
+    }
+
+    let now = Date()
+    var deliveries: [BackfillType: SyncProgress.BackgroundDelivery] = [:]
+
+    for (backfillType, sampleTypes) in sampleTypesByBackfillType {
+      // A failed registration keeps the frequency applied before it, which no longer holds.
+      let registeredSampleTypes = sampleTypes.filter { enablementStates[$0] != .failed }
+      let registeredFrequencies = registeredSampleTypes.compactMap { sampleType in
+        appliedFrequencies[sampleType.identifier].flatMap(HKUpdateFrequency.init(rawValue:))
+      }
+
+      // A delivery of any of the sample types syncs the resource.
+      let mostFrequent = registeredFrequencies.min { $0.rawValue < $1.rawValue }
+
+      deliveries[backfillType] = SyncProgress.BackgroundDelivery(
+        appliedFrequency: mostFrequent.flatMap { SyncProgress.BackgroundDeliveryFrequency($0) },
+        updatedAt: now
+      )
+    }
+
+    SyncProgressStore.shared.recordBackgroundDelivery(deliveries)
   }
 
   func desiredBackgroundDeliveryFrequency(
@@ -893,6 +940,31 @@ extension VitalHealthKitClient {
       let resources = VitalHealthKitStore.sampleTypeToVitalResource(type: sampleType)
       return resources.contains { $0.backfillType == backfillType }
     }
+  }
+
+  /// The frequency each sample type in `backgroundDeliveryStates(for:)` is registered at, for display.
+  /// Sample types not registered, including those whose registration failed, are left out.
+  func appliedBackgroundDeliveryFrequencies(
+    for backfillType: BackfillType
+  ) -> [HKSampleType: SyncProgress.BackgroundDeliveryFrequency] {
+    let appliedFrequencies = storage.appliedBackgroundDeliveryFrequencies
+    var frequencies: [HKSampleType: SyncProgress.BackgroundDeliveryFrequency] = [:]
+
+    for (sampleType, state) in backgroundDeliveryStates(for: backfillType) where state != .failed {
+      let frequency = appliedFrequencies[sampleType.identifier]
+        .flatMap(HKUpdateFrequency.init(rawValue:))
+        .flatMap { SyncProgress.BackgroundDeliveryFrequency($0) }
+
+      frequencies[sampleType] = frequency
+    }
+
+    return frequencies
+  }
+
+  /// The frequency configured for the backfill type in the cached sync state, for display.
+  func configuredBackgroundDeliveryFrequency(for backfillType: BackfillType) -> SyncProgress.BackgroundDeliveryFrequency {
+    let configuredFrequencies = storage.getLocalSyncState()?.backgroundSyncFrequencies
+    return SyncProgress.BackgroundDeliveryFrequency(configuredFrequencies?[backfillType])
   }
 
   // We can only register handlers once, and this must happen before the app finishes launching.
@@ -1868,6 +1940,35 @@ extension SyncProgressStore {
 
     recordSync(syncID, status, errorDetails: errorSummary)
     VitalLogger.healthKit.error("\(status) \(errorSummary)", source: "Sync")
+  }
+}
+
+extension SyncProgress.BackgroundDeliveryFrequency {
+  init?(_ frequency: HKUpdateFrequency) {
+    switch frequency {
+    case .immediate:
+      self = .immediate
+    case .hourly:
+      self = .hourly
+    case .daily:
+      self = .daily
+    case .weekly:
+      self = .weekly
+    @unknown default:
+      return nil
+    }
+  }
+
+  /// A resource without a configured frequency is not throttled.
+  init(_ frequency: BackgroundSyncFrequency?) {
+    switch frequency {
+    case nil:
+      self = .immediate
+    case .hourly:
+      self = .hourly
+    case .daily:
+      self = .daily
+    }
   }
 }
 

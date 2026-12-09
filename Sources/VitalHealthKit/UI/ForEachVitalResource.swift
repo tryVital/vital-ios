@@ -304,7 +304,9 @@ private struct ResourceProgressDetailView: View {
           DailyCardView(
             latestSync: resource.syncs.last(where: SyncFeedLane.daily.contains),
             isBackgroundDeliveryConfigured: VitalHealthKitClient.shared.backgroundDeliveryEnabled.value == true,
-            backgroundDeliveryStates: VitalHealthKitClient.shared.backgroundDeliveryStates(for: key)
+            backgroundDeliveryStates: VitalHealthKitClient.shared.backgroundDeliveryStates(for: key),
+            appliedFrequencies: VitalHealthKitClient.shared.appliedBackgroundDeliveryFrequencies(for: key),
+            configuredFrequency: VitalHealthKitClient.shared.configuredBackgroundDeliveryFrequency(for: key)
           )
         }
         .isDetailLink(false)
@@ -355,6 +357,8 @@ private struct DailyCardView: View {
   let latestSync: SyncProgress.Sync?
   let isBackgroundDeliveryConfigured: Bool
   let backgroundDeliveryStates: [HKSampleType: BackgroundDeliveryEnablement.State]
+  let appliedFrequencies: [HKSampleType: SyncProgress.BackgroundDeliveryFrequency]
+  let configuredFrequency: SyncProgress.BackgroundDeliveryFrequency
 
   var body: some View {
     VStack(alignment: .leading, spacing: 4) {
@@ -393,7 +397,9 @@ private struct DailyCardView: View {
 
       BackgroundDeliveryStatusView(
         isConfigured: isBackgroundDeliveryConfigured,
-        states: backgroundDeliveryStates
+        states: backgroundDeliveryStates,
+        appliedFrequencies: appliedFrequencies,
+        configuredFrequency: configuredFrequency
       )
     }
   }
@@ -594,12 +600,28 @@ private enum HistoricalState {
 private struct BackgroundDeliveryStatusView: View {
   let isConfigured: Bool
   let states: [HKSampleType: BackgroundDeliveryEnablement.State]
+  let appliedFrequencies: [HKSampleType: SyncProgress.BackgroundDeliveryFrequency]
+  let configuredFrequency: SyncProgress.BackgroundDeliveryFrequency
 
   var body: some View {
     VStack(alignment: .leading) {
       Text(verbatim: "Background delivery: \(title)")
         .foregroundColor(Color.secondary)
         .font(Font.footnote)
+
+      if distinctAppliedFrequencies.count > 1 {
+        ForEach(observedSampleTypes, id: \.self) { sampleType in
+          Text(verbatim: "\(sampleType.shortenedIdentifier): \(frequencyName(appliedFrequencies[sampleType]))")
+            .foregroundColor(Color.secondary)
+            .font(Font.footnote)
+        }
+      }
+
+      if isConfigured && !states.isEmpty && distinctAppliedFrequencies != [configuredFrequency] {
+        Text(verbatim: "Configured: \(configuredFrequency.rawValue)")
+          .foregroundColor(Color.secondary)
+          .font(Font.footnote)
+      }
 
       ForEach(sampleTypes(in: .failed), id: \.self) { sampleType in
         Text(verbatim: "Failed: \(sampleType.shortenedIdentifier)")
@@ -625,12 +647,37 @@ private struct BackgroundDeliveryStatusView: View {
     }
 
     let enabledCount = sampleTypes(in: .enabled).count
+    let status: String
 
     if enabledCount == states.count {
-      return "Enabled"
+      status = "Enabled"
+    } else {
+      status = "Enabled for \(enabledCount) of \(states.count)"
     }
 
-    return "Enabled for \(enabledCount) of \(states.count)"
+    // Several frequencies are listed per sample type instead.
+    if distinctAppliedFrequencies.count == 1, let frequency = distinctAppliedFrequencies.first {
+      return "\(status) · \(frequency.rawValue)"
+    }
+
+    return status
+  }
+
+  /// The distinct frequencies the sample types are registered at.
+  private var distinctAppliedFrequencies: Set<SyncProgress.BackgroundDeliveryFrequency> {
+    Set(appliedFrequencies.values)
+  }
+
+  private var observedSampleTypes: [HKSampleType] {
+    states.keys.sorted { $0.shortenedIdentifier < $1.shortenedIdentifier }
+  }
+
+  private func frequencyName(_ frequency: SyncProgress.BackgroundDeliveryFrequency?) -> String {
+    guard let frequency else {
+      return "not registered"
+    }
+
+    return frequency.rawValue
   }
 
   private func sampleTypes(in state: BackgroundDeliveryEnablement.State) -> [HKSampleType] {

@@ -202,6 +202,176 @@ final class BackgroundDeliveryTests: XCTestCase {
   }
 
   @MainActor
+  func testBackgroundRefreshRecordsRegistrationInSyncProgress() async throws {
+    SyncProgressStore.shared.clear()
+    defer { SyncProgressStore.shared.clear() }
+
+    let stepCount = HKQuantityType.quantityType(forIdentifier: .stepCount)!
+    let exerciseTime = HKQuantityType.quantityType(forIdentifier: .appleExerciseTime)!
+    let heartRate = HKQuantityType.quantityType(forIdentifier: .heartRate)!
+    let storage = VitalHealthKitStorage(storage: .debug)
+    try storage.setLocalSyncState(LocalSyncState(
+      status: .active, historicalStageAnchor: Date(), defaultDaysToBackfill: 90,
+      teamDataPullPreferences: nil, ingestionStart: .distantPast, ingestionEnd: nil,
+      perDeviceActivityTS: false, expiresAt: .distantFuture, reportingInterval: nil,
+      params: Self.params, backgroundSyncFrequencies: .init([.activity: .daily, .heartrate: .hourly])
+    ))
+
+    var store = VitalHealthKitStore.debug
+    // Step count feeds both `activity` and the unconfigured `steps`, so it registers at immediate.
+    // Exercise time feeds only `activity`, so it registers at daily.
+    store.authorizationState = { _ in
+      (
+        [.activity: true, .individual(.steps): true, .vitals(.heartRate): true],
+        [stepCount: .sharingAuthorized, exerciseTime: .sharingAuthorized, heartRate: .sharingAuthorized],
+        [stepCount, exerciseTime, heartRate]
+      )
+    }
+
+    let client = VitalHealthKitClient(
+      configuration: .init(value: .init(backgroundDeliveryEnabled: true, connectionPolicy: .explicit)),
+      store: store, storage: storage, vitalClient: .debug
+    )
+    try await client.checkBackgroundUpdates(isBackgroundEnabled: true)
+
+    let deadline = Date().addingTimeInterval(5)
+    while SyncProgressStore.shared.get().backfillTypes[.heartrate]?.backgroundDelivery == nil && Date() < deadline {
+      try? await Task.sleep(nanoseconds: 10_000_000)
+    }
+
+    let progress = SyncProgressStore.shared.get().backfillTypes
+
+    // A step count delivery syncs `activity`, so it can sync immediately despite being daily.
+    XCTAssertEqual(progress[.activity]?.backgroundDelivery?.appliedFrequency, .immediate)
+    XCTAssertEqual(progress[.steps]?.backgroundDelivery?.appliedFrequency, .immediate)
+    XCTAssertEqual(progress[.heartrate]?.backgroundDelivery?.appliedFrequency, .hourly)
+  }
+
+  @MainActor
+  func testRecordedBackgroundDeliveryOnlyCoversActiveResources() async throws {
+    SyncProgressStore.shared.clear()
+    defer { SyncProgressStore.shared.clear() }
+
+    let stepCount = HKQuantityType.quantityType(forIdentifier: .stepCount)!
+    let storage = VitalHealthKitStorage(storage: .debug)
+    try storage.setLocalSyncState(LocalSyncState(
+      status: .active, historicalStageAnchor: Date(), defaultDaysToBackfill: 90,
+      teamDataPullPreferences: nil, ingestionStart: .distantPast, ingestionEnd: nil,
+      perDeviceActivityTS: false, expiresAt: .distantFuture, reportingInterval: nil,
+      params: Self.params, backgroundSyncFrequencies: .init([.activity: .daily])
+    ))
+
+    var store = VitalHealthKitStore.debug
+    store.authorizationState = { _ in
+      ([.activity: true], [stepCount: .sharingAuthorized], [stepCount])
+    }
+
+    let client = VitalHealthKitClient(
+      configuration: .init(value: .init(backgroundDeliveryEnabled: true, connectionPolicy: .explicit)),
+      store: store, storage: storage, vitalClient: .debug
+    )
+    try await client.checkBackgroundUpdates(isBackgroundEnabled: true)
+
+    let deadline = Date().addingTimeInterval(5)
+    while SyncProgressStore.shared.get().backfillTypes[.activity]?.backgroundDelivery == nil && Date() < deadline {
+      try? await Task.sleep(nanoseconds: 10_000_000)
+    }
+
+    let progress = SyncProgressStore.shared.get().backfillTypes
+    XCTAssertEqual(progress[.activity]?.backgroundDelivery?.appliedFrequency, .daily)
+    XCTAssertNil(progress[.steps]?.backgroundDelivery)
+  }
+
+  @MainActor
+  func testFailedRegistrationIsNotRecordedAsApplied() async throws {
+    SyncProgressStore.shared.clear()
+    defer { SyncProgressStore.shared.clear() }
+
+    let heartRate = HKQuantityType.quantityType(forIdentifier: .heartRate)!
+    let glucose = HKQuantityType.quantityType(forIdentifier: .bloodGlucose)!
+    let storage = VitalHealthKitStorage(storage: .debug)
+    try storage.setLocalSyncState(LocalSyncState(
+      status: .active, historicalStageAnchor: Date(), defaultDaysToBackfill: 90,
+      teamDataPullPreferences: nil, ingestionStart: .distantPast, ingestionEnd: nil,
+      perDeviceActivityTS: false, expiresAt: .distantFuture, reportingInterval: nil,
+      params: Self.params, backgroundSyncFrequencies: .init([.heartrate: .hourly])
+    ))
+    // Registered at hourly in an earlier run. Registering it again in this run fails.
+    storage.appliedBackgroundDeliveryFrequencies = [heartRate.identifier: HKUpdateFrequency.hourly.rawValue]
+
+    var store = VitalHealthKitStore.debug
+    store.authorizationState = { _ in
+      (
+        [.vitals(.heartRate): true, .vitals(.glucose): true],
+        [heartRate: .sharingAuthorized, glucose: .sharingAuthorized],
+        [heartRate, glucose]
+      )
+    }
+    store.enableBackgroundDelivery = { type, _, completion in
+      completion(type != heartRate, nil)
+    }
+
+    let client = VitalHealthKitClient(
+      configuration: .init(value: .init(backgroundDeliveryEnabled: true, connectionPolicy: .explicit)),
+      store: store, storage: storage, vitalClient: .debug
+    )
+    try await client.checkBackgroundUpdates(isBackgroundEnabled: true)
+
+    let deadline = Date().addingTimeInterval(5)
+    while SyncProgressStore.shared.get().backfillTypes[.glucose]?.backgroundDelivery == nil && Date() < deadline {
+      try? await Task.sleep(nanoseconds: 10_000_000)
+    }
+
+    let progress = SyncProgressStore.shared.get().backfillTypes
+    XCTAssertEqual(progress[.glucose]?.backgroundDelivery?.appliedFrequency, .immediate)
+    XCTAssertNotNil(progress[.heartrate]?.backgroundDelivery)
+    XCTAssertNil(progress[.heartrate]?.backgroundDelivery?.appliedFrequency)
+    XCTAssertEqual(client.appliedBackgroundDeliveryFrequencies(for: .heartrate), [:])
+  }
+
+  func testRecordingBackgroundDeliveryKeepsUnchangedRegistrationsAndClearsRemovedOnes() {
+    let store = SyncProgressStore()
+    let earlier = Date(timeIntervalSince1970: 0)
+    let later = Date(timeIntervalSince1970: 3600)
+
+    func delivery(_ frequency: SyncProgress.BackgroundDeliveryFrequency, at date: Date) -> SyncProgress.BackgroundDelivery {
+      SyncProgress.BackgroundDelivery(appliedFrequency: frequency, updatedAt: date)
+    }
+
+    store.recordBackgroundDelivery([.heartrate: delivery(.hourly, at: earlier), .glucose: delivery(.daily, at: earlier)])
+
+    // Heart rate is unchanged, so it keeps its timestamp. Glucose is no longer registered.
+    store.recordBackgroundDelivery([.heartrate: delivery(.hourly, at: later)])
+    XCTAssertEqual(store.get().backfillTypes[.heartrate]?.backgroundDelivery?.updatedAt, earlier)
+    XCTAssertNil(store.get().backfillTypes[.glucose]?.backgroundDelivery)
+
+    store.recordBackgroundDelivery([.heartrate: delivery(.daily, at: later)])
+    XCTAssertEqual(store.get().backfillTypes[.heartrate]?.backgroundDelivery?.updatedAt, later)
+  }
+
+  func testBackgroundDeliveryInSyncProgressEncodesForTheBackend() throws {
+    var progress = SyncProgress()
+    progress.backfillTypes[.activity] = SyncProgress.Resource(
+      backgroundDelivery: SyncProgress.BackgroundDelivery(
+        appliedFrequency: .hourly,
+        updatedAt: Date(timeIntervalSince1970: 0)
+      )
+    )
+
+    let encoder = JSONEncoder()
+    encoder.keyEncodingStrategy = .convertToSnakeCase
+    encoder.dateEncodingStrategy = .iso8601
+    let json = try XCTUnwrap(JSONSerialization.jsonObject(with: encoder.encode(progress)) as? [String: Any])
+    let resources = try XCTUnwrap(json["backfill_types"] as? [String: Any])
+    let activity = try XCTUnwrap(resources["activity"] as? [String: Any])
+    let delivery = try XCTUnwrap(activity["background_delivery"] as? [String: Any])
+
+    XCTAssertEqual(delivery["applied_frequency"] as? String, "hourly")
+    XCTAssertEqual(delivery["updated_at"] as? String, "1970-01-01T00:00:00Z")
+    XCTAssertEqual(delivery.count, 2)
+  }
+
+  @MainActor
   private func waitForAppliedFrequencies(
     _ storage: VitalHealthKitStorage,
     _ expected: [String: HKUpdateFrequency.RawValue],
