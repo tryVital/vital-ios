@@ -680,7 +680,6 @@ extension VitalHealthKitClient {
     activeResources: Set<RemappedVitalResource>
   ) {
     let appliedFrequencies = storage.appliedBackgroundDeliveryFrequencies
-    let enablementStates = backgroundDeliveryEnablement.states
 
     var sampleTypesByBackfillType: [BackfillType: Set<HKSampleType>] = [:]
     for sampleType in sampleTypes {
@@ -697,9 +696,9 @@ extension VitalHealthKitClient {
     var deliveries: [BackfillType: SyncProgress.BackgroundDelivery] = [:]
 
     for (backfillType, sampleTypes) in sampleTypesByBackfillType {
-      // A failed registration keeps the frequency applied before it, which no longer holds.
-      let registeredSampleTypes = sampleTypes.filter { enablementStates[$0] != .failed }
-      let registeredFrequencies = registeredSampleTypes.compactMap { sampleType in
+      // A failed registration leaves the earlier one in place, so its applied frequency still
+      // holds. Disabling the earlier one is what removes the applied frequency.
+      let registeredFrequencies = sampleTypes.compactMap { sampleType in
         appliedFrequencies[sampleType.identifier].flatMap(HKUpdateFrequency.init(rawValue:))
       }
 
@@ -950,14 +949,14 @@ extension VitalHealthKitClient {
   }
 
   /// The frequency each sample type in `backgroundDeliveryStates(for:)` is registered at, for display.
-  /// Sample types not registered, including those whose registration failed, are left out.
+  /// Sample types not registered are left out.
   func appliedBackgroundDeliveryFrequencies(
     for backfillType: BackfillType
   ) -> [HKSampleType: SyncProgress.BackgroundDeliveryFrequency] {
     let appliedFrequencies = storage.appliedBackgroundDeliveryFrequencies
     var frequencies: [HKSampleType: SyncProgress.BackgroundDeliveryFrequency] = [:]
 
-    for (sampleType, state) in backgroundDeliveryStates(for: backfillType) where state != .failed {
+    for sampleType in backgroundDeliveryStates(for: backfillType).keys {
       let frequency = appliedFrequencies[sampleType.identifier]
         .flatMap(HKUpdateFrequency.init(rawValue:))
         .flatMap { SyncProgress.BackgroundDeliveryFrequency($0) }

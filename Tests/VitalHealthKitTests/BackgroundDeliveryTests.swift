@@ -318,7 +318,7 @@ final class BackgroundDeliveryTests: XCTestCase {
   }
 
   @MainActor
-  func testFailedRegistrationIsNotRecordedAsApplied() async throws {
+  func testFailedRegistrationKeepsTheEarlierAppliedFrequency() async throws {
     SyncProgressStore.shared.clear()
     defer { SyncProgressStore.shared.clear() }
 
@@ -359,9 +359,9 @@ final class BackgroundDeliveryTests: XCTestCase {
 
     let progress = SyncProgressStore.shared.get().backfillTypes
     XCTAssertEqual(progress[.glucose]?.backgroundDelivery?.appliedFrequency, .immediate)
-    XCTAssertNotNil(progress[.heartrate]?.backgroundDelivery)
-    XCTAssertNil(progress[.heartrate]?.backgroundDelivery?.appliedFrequency)
-    XCTAssertEqual(client.appliedBackgroundDeliveryFrequencies(for: .heartrate), [:])
+    // The registration from the earlier run is still in place.
+    XCTAssertEqual(progress[.heartrate]?.backgroundDelivery?.appliedFrequency, .hourly)
+    XCTAssertEqual(client.backgroundDeliveryEnablement.failures, [heartRate])
   }
 
   func testRecordingBackgroundDeliveryKeepsUnchangedRegistrationsAndClearsRemovedOnes() {
