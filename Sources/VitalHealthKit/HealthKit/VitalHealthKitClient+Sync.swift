@@ -548,7 +548,9 @@ extension VitalHealthKitClient {
     }
 
     let priority = remappedResource.wrapped.priority
-    let prerequisites = VitalResource.all.filter { $0.priority < priority }
+    // Workout streams sync only when workouts are queued, so a user without workouts never
+    // records one. Waiting on it would stall every lower-priority resource indefinitely.
+    let prerequisites = VitalResource.all.filter { $0.priority < priority && $0 != .workoutStream }
 
     let state = try await authorizationState(store: self.store)
     let resourcesToCheck = state.activeResources

@@ -354,6 +354,25 @@ final class HistoricalBackfillTests: XCTestCase {
     XCTAssertEqual(registrations, 1)
     XCTAssertTrue(storage.historicalStageDone(for: resource))
   }
+  func testLegacyPrioritizationDoesNotWaitForUnsyncedWorkoutStream() async throws {
+    let storage = VitalHealthKitStorage(storage: .debug)
+    try storage.setLocalSyncState(state(modern: false))
+    SyncProgressStore.shared.clear()
+    var store = VitalHealthKitStore.debug
+    store.authorizationState = { _ in ([.workout: true, .workoutStream: true, .vitals(.glucose): true], [:], []) }
+    let client = VitalHealthKitClient(configuration: .init(value: .init()), store: store, storage: storage, vitalClient: .debug)
+    let glucose = VitalHealthKitStore.remapResource(.vitals(.glucose))
+
+    // An unsynced workout history still holds glucose back.
+    let waitsForWorkout = try await client.prioritizeSync(glucose, [])
+    XCTAssertFalse(waitsForWorkout)
+
+    // A workout stream that never synced does not.
+    storage.markHistoricalStageDone(for: VitalHealthKitStore.remapResource(.workout))
+    let admitted = try await client.prioritizeSync(glucose, [])
+    XCTAssertTrue(admitted)
+  }
+
   func testWorkoutMilestonesWaitForEnabledStreams() async throws {
     let storage = VitalHealthKitStorage(storage: .debug)
     try storage.setLocalSyncState(state())
