@@ -34,6 +34,10 @@ public struct SyncProgress: Codable {
     case healthKitCalloutBackground = 0
     case healthKitCalloutForeground = 1
     case backgroundProcessingTask = 2
+
+    /// A sync was deferred until the device is first unlocked, since sync state cannot be read
+    /// before. The deferred sync runs once it is unlocked.
+    case syncDeferredUntilFirstUnlock = 5
   }
 
   public struct Event<EventType: Equatable & Codable>: Codable, Identifiable {
