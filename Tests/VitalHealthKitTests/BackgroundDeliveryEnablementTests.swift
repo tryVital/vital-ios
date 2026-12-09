@@ -41,6 +41,21 @@ final class BackgroundDeliveryEnablementTests: XCTestCase {
     XCTAssertEqual(enablement.states, [:])
   }
 
+  func testRetainForgetsOnlySampleTypesNoLongerObserved() {
+    let enablement = BackgroundDeliveryEnablement()
+
+    let stepCountAttempt = enablement.beginAttempt(for: stepCount)
+    let heartRateAttempt = enablement.beginAttempt(for: heartRate)
+    enablement.recordResult(succeeded: true, for: stepCount, attemptID: stepCountAttempt)
+
+    enablement.retain(only: [stepCount])
+    XCTAssertEqual(enablement.states, [stepCount: .enabled])
+
+    // The attempt for the sample type no longer observed is stale.
+    enablement.recordResult(succeeded: false, for: heartRate, attemptID: heartRateAttempt)
+    XCTAssertEqual(enablement.failures, [])
+  }
+
   func testStaleResultIsIgnored() {
     let enablement = BackgroundDeliveryEnablement()
 
@@ -118,6 +133,21 @@ final class BackgroundDeliveryEnablementTests: XCTestCase {
     client.retryFailedBackgroundDeliveryEnablement()
     try await Task.sleep(nanoseconds: 300_000_000)
     XCTAssertEqual(attempts.count(for: glucose), 1)
+  }
+
+  func testObservingMoreTypesKeepsStatesOfTypesStillObserved() async throws {
+    let attempts = EnablementAttempts(failingOnce: stepCount)
+    let authorized = AuthorizedTypes([heartRate])
+    let client = try await makeConfiguredClient(attempts: attempts, authorized: authorized)
+    await waitUntil { client.backgroundDeliveryEnablement.states == [self.heartRate: .enabled] }
+
+    // Heart rate is still registered from earlier in this run, so it is not registered again.
+    authorized.set([heartRate, glucose])
+    try await client.checkBackgroundUpdates(isBackgroundEnabled: true)
+    await waitUntil { client.backgroundDeliveryEnablement.states[self.glucose] == .enabled }
+
+    XCTAssertEqual(client.backgroundDeliveryEnablement.states, [heartRate: .enabled, glucose: .enabled])
+    XCTAssertEqual(attempts.count(for: heartRate), 1)
   }
 
   func testSignOutForgetsFailuresBeforeDisablingDelivery() async throws {

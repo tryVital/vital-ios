@@ -504,8 +504,8 @@ extension VitalHealthKitClient {
     let typesCount = bundles.reduce(0) { $0 + $1.count }
     VitalLogger.healthKit.info("will observe \(typesCount) types", source: "StartObservers")
 
-    // Failures from the previously observed sample types no longer apply.
-    backgroundDeliveryEnablement.reset()
+    // Failures of sample types no longer observed no longer apply.
+    backgroundDeliveryEnablement.retain(only: Set(bundles.lazy.flatMap { $0 }))
 
     let stream: AsyncStream<BackgroundDeliveryStage>
     let streamContinuation: AsyncStream<BackgroundDeliveryStage>.Continuation
