@@ -1,3 +1,4 @@
+import HealthKit
 import SwiftUI
 import VitalCore
 
@@ -45,6 +46,7 @@ private let durationFormatter = {
 /// ```
 public struct ForEachVitalResource: View {
   @State var items: [(key: BackfillType, value: SyncProgress.Resource)] = []
+  @State var backfills: [BackfillType: HistoricalBackfill] = [:]
   @State var nextSchedule: Date? = nil
 
   public init() {}
@@ -72,7 +74,9 @@ public struct ForEachVitalResource: View {
                 .font(Font.subheadline)
             }
 
-            if let history = resource.latestHistoricalSync {
+            let historicalState = HistoricalState(backfill: backfills[key], latestSync: resource.latestHistoricalSync)
+
+            if let history = resource.latestHistoricalSync, historicalState.isOngoing {
               HStack(spacing: 4) {
                 icon(for: history.lastStatus)
                   .frame(width: 14, height: 14)
@@ -104,6 +108,14 @@ public struct ForEachVitalResource: View {
     ) { progress in
       self.items = progress.backfillTypes
         .sorted(by: { $0.key.rawValue.compare($1.key.rawValue) == .orderedAscending })
+
+      let storage = VitalHealthKitClient.shared.storage
+      var backfills: [BackfillType: HistoricalBackfill] = [:]
+      for backfillType in progress.backfillTypes.keys {
+        backfills[backfillType] = storage.peekHistoricalBackfill(for: backfillType)
+      }
+      self.backfills = backfills
+
       self.nextSchedule = SyncProgressReporter.shared.nextSchedule()
     }
 
@@ -278,6 +290,10 @@ private struct ResourceProgressDetailView: View {
   @Binding var resource: SyncProgress.Resource
   @State var lane = Lane.daily
 
+  var backfill: HistoricalBackfill? {
+    VitalHealthKitClient.shared.storage.peekHistoricalBackfill(for: key)
+  }
+
   var sections: [ItemSection] {
     let calendar = GregorianCalendar(timeZone: .current)
     let syncs = resource.syncs.filter(lane.contains)
@@ -294,6 +310,18 @@ private struct ResourceProgressDetailView: View {
 
   var body: some View {
     List {
+      Section {
+        HistoricalStatusView(
+          state: HistoricalState(backfill: backfill, latestSync: resource.latestHistoricalSync),
+          backfill: backfill
+        )
+
+        BackgroundDeliveryStatusView(
+          isConfigured: VitalHealthKitClient.shared.backgroundDeliveryEnabled.value == true,
+          states: VitalHealthKitClient.shared.backgroundDeliveryStates(for: key)
+        )
+      }
+
       Section {
         Picker("Lane", selection: $lane) {
           ForEach(Lane.allCases) { lane in
@@ -391,6 +419,147 @@ private struct ResourceProgressDetailView: View {
       }
     }
     .navigationTitle(Text(key.rawValue))
+  }
+}
+
+/// The state of a resource's historical backfill as a whole, across all its windows.
+private enum HistoricalState {
+  case notStarted
+  case inProgress
+  case errored
+  case completed
+
+  init(backfill: HistoricalBackfill?, latestSync: SyncProgress.Sync?) {
+    let hasFailures = (backfill?.failedAttempts ?? 0) > 0 || backfill?.skippedFailure != nil
+
+    if latestSync?.lastStatus == .error || hasFailures {
+      self = .errored
+    } else if backfill?.completed == true {
+      self = .completed
+    } else if backfill == nil && latestSync == nil {
+      self = .notStarted
+    } else {
+      self = .inProgress
+    }
+  }
+
+  var isOngoing: Bool {
+    switch self {
+    case .inProgress, .errored:
+      return true
+    case .notStarted, .completed:
+      return false
+    }
+  }
+
+  var title: String {
+    switch self {
+    case .notStarted:
+      return "Not Started"
+    case .inProgress:
+      return "In Progress"
+    case .errored:
+      return "Error"
+    case .completed:
+      return "Completed"
+    }
+  }
+}
+
+private struct HistoricalStatusView: View {
+  let state: HistoricalState
+  let backfill: HistoricalBackfill?
+
+  var body: some View {
+    VStack(alignment: .leading) {
+      HStack(alignment: .center) {
+        Text("Historical")
+        Spacer()
+        Text(verbatim: state.title)
+          .foregroundColor(Color.secondary)
+      }
+
+      if let backfill {
+        Text(verbatim: "Range: \(dayRange(backfill.historyStart, backfill.historyEnd))")
+          .foregroundColor(Color.secondary)
+          .font(Font.footnote)
+
+        if !backfill.completed {
+          Text(verbatim: "Window: \(dayRange(backfill.windowStart, backfill.windowEnd))")
+            .foregroundColor(Color.secondary)
+            .font(Font.footnote)
+        }
+
+        if backfill.failedAttempts > 0 {
+          Text(verbatim: "Failed attempts: \(backfill.failedAttempts)")
+            .foregroundColor(Color.secondary)
+            .font(Font.footnote)
+        }
+
+        if let failure = backfill.skippedFailure {
+          Text(verbatim: "Skipped: \(failure.errorType) - \(failure.errorDetails)")
+            .foregroundColor(Color.secondary)
+            .font(Font.footnote)
+        }
+      }
+    }
+  }
+
+  private func dayRange(_ start: Date, _ end: Date) -> String {
+    "\(dateFormatter.string(from: start)) - \(dateFormatter.string(from: end))"
+  }
+}
+
+private struct BackgroundDeliveryStatusView: View {
+  let isConfigured: Bool
+  let states: [HKSampleType: BackgroundDeliveryEnablement.State]
+
+  var body: some View {
+    VStack(alignment: .leading) {
+      HStack(alignment: .center) {
+        Text("Background Delivery")
+        Spacer()
+        Text(verbatim: title)
+          .foregroundColor(Color.secondary)
+      }
+
+      ForEach(sampleTypes(in: .failed), id: \.self) { sampleType in
+        Text(verbatim: "Failed: \(sampleType.shortenedIdentifier)")
+          .foregroundColor(Color.secondary)
+          .font(Font.footnote)
+      }
+
+      ForEach(sampleTypes(in: .enabling), id: \.self) { sampleType in
+        Text(verbatim: "Enabling: \(sampleType.shortenedIdentifier)")
+          .foregroundColor(Color.secondary)
+          .font(Font.footnote)
+      }
+    }
+  }
+
+  private var title: String {
+    if !isConfigured {
+      return "Not Configured"
+    }
+
+    if states.isEmpty {
+      return "Not Observed"
+    }
+
+    let enabledCount = sampleTypes(in: .enabled).count
+
+    if enabledCount == states.count {
+      return "Enabled"
+    }
+
+    return "Enabled for \(enabledCount) of \(states.count)"
+  }
+
+  private func sampleTypes(in state: BackgroundDeliveryEnablement.State) -> [HKSampleType] {
+    states
+      .filter { $0.value == state }
+      .map(\.key)
+      .sorted { $0.shortenedIdentifier < $1.shortenedIdentifier }
   }
 }
 
