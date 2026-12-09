@@ -80,10 +80,16 @@ final class BackgroundDeliveryTests: XCTestCase {
     let temperature = VitalHealthKitStore.remapResource(.basalBodyTemperature)
     let cycle = VitalHealthKitStore.remapResource(.menstrualCycle)
 
-    // An unconfigured resource is not throttled, so the shared type stays immediate.
+    // An unconfigured resource does not count, so the configured one throttles the shared type.
     XCTAssertEqual(client.desiredBackgroundDeliveryFrequency(
       for: type, activeResources: [temperature, cycle],
       configuredFrequencies: .init([.basalBodyTemperature: .daily])
+    ), .daily)
+
+    // No active resource is configured.
+    XCTAssertEqual(client.desiredBackgroundDeliveryFrequency(
+      for: type, activeResources: [temperature, cycle],
+      configuredFrequencies: .init()
     ), .immediate)
 
     XCTAssertEqual(client.desiredBackgroundDeliveryFrequency(
@@ -96,6 +102,35 @@ final class BackgroundDeliveryTests: XCTestCase {
       for: type, activeResources: [temperature],
       configuredFrequencies: .init([.basalBodyTemperature: .daily])
     ), .daily)
+  }
+
+  func testSupplementaryTypesFollowTheirOwnResource() {
+    let storage = VitalHealthKitStorage(storage: .debug)
+    let client = VitalHealthKitClient(store: .debug, storage: storage, vitalClient: .debug)
+    let heartRate = HKQuantityType.quantityType(forIdentifier: .heartRate)!
+    let active: Set<RemappedVitalResource> = [
+      VitalHealthKitStore.remapResource(.activity),
+      VitalHealthKitStore.remapResource(.workout),
+      VitalHealthKitStore.remapResource(.vitals(.heartRate)),
+    ]
+
+    // Activity and workouts read heart rate as a supplementary type, so their frequencies do not
+    // throttle it.
+    XCTAssertEqual(client.desiredBackgroundDeliveryFrequency(
+      for: heartRate, activeResources: active,
+      configuredFrequencies: .init([.activity: .daily, .workouts: .daily])
+    ), .immediate)
+
+    XCTAssertEqual(client.desiredBackgroundDeliveryFrequency(
+      for: heartRate, activeResources: active,
+      configuredFrequencies: .init([.activity: .daily, .heartrate: .hourly])
+    ), .hourly)
+
+    // Throttling heart rate does not throttle workouts.
+    XCTAssertEqual(client.desiredBackgroundDeliveryFrequency(
+      for: HKSampleType.workoutType(), activeResources: active,
+      configuredFrequencies: .init([.heartrate: .daily])
+    ), .immediate)
   }
 
   func testDesiredFrequencyDependsOnResourceEntry() {
@@ -218,8 +253,8 @@ final class BackgroundDeliveryTests: XCTestCase {
     ))
 
     var store = VitalHealthKitStore.debug
-    // Step count feeds both `activity` and the unconfigured `steps`, so it registers at immediate.
-    // Exercise time feeds only `activity`, so it registers at daily.
+    // Step count feeds both `activity` and the unconfigured `steps`, so only `activity` counts.
+    // Exercise time feeds only `activity`.
     store.authorizationState = { _ in
       (
         [.activity: true, .individual(.steps): true, .vitals(.heartRate): true],
@@ -241,9 +276,9 @@ final class BackgroundDeliveryTests: XCTestCase {
 
     let progress = SyncProgressStore.shared.get().backfillTypes
 
-    // A step count delivery syncs `activity`, so it can sync immediately despite being daily.
-    XCTAssertEqual(progress[.activity]?.backgroundDelivery?.appliedFrequency, .immediate)
-    XCTAssertEqual(progress[.steps]?.backgroundDelivery?.appliedFrequency, .immediate)
+    // `steps` is throttled with `activity`, since they share step count.
+    XCTAssertEqual(progress[.activity]?.backgroundDelivery?.appliedFrequency, .daily)
+    XCTAssertEqual(progress[.steps]?.backgroundDelivery?.appliedFrequency, .daily)
     XCTAssertEqual(progress[.heartrate]?.backgroundDelivery?.appliedFrequency, .hourly)
   }
 

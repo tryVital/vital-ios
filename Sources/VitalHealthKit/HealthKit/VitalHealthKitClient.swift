@@ -715,6 +715,13 @@ extension VitalHealthKitClient {
     SyncProgressStore.shared.recordBackgroundDelivery(deliveries)
   }
 
+  /// The frequency to register a sample type at: the most frequent of the frequencies configured
+  /// for the active resources it feeds. Resources without a configured frequency do not count, so
+  /// a resource sharing a sample type with a configured one is throttled with it. A sample type
+  /// that no active resource configures registers at immediate.
+  ///
+  /// Supplementary types, e.g., heart rate read for workouts, do not feed a resource here, so
+  /// their own resources' frequencies apply.
   func desiredBackgroundDeliveryFrequency(
     for sampleType: HKSampleType,
     activeResources: Set<RemappedVitalResource>,
@@ -723,18 +730,18 @@ extension VitalHealthKitClient {
     let resources = VitalHealthKitStore.sampleTypeToVitalResource(type: sampleType)
       .map(VitalHealthKitStore.remapResource)
       .filter(activeResources.contains)
-    guard !resources.isEmpty else {
-      return .immediate
-    }
 
-    // The most frequent need wins. A resource without a configured frequency is not throttled.
-    let frequencies = resources.map { resource -> HKUpdateFrequency in
+    let frequencies = resources.compactMap { resource -> HKUpdateFrequency? in
       switch configuredFrequencies[resource.wrapped.backfillType] {
-      case nil: return .immediate
-      case .hourly: return .hourly
-      case .daily: return .daily
+      case nil:
+        return nil
+      case .hourly:
+        return .hourly
+      case .daily:
+        return .daily
       }
     }
+
     return frequencies.min { $0.rawValue < $1.rawValue } ?? .immediate
   }
 
