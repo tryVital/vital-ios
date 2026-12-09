@@ -90,6 +90,9 @@ public enum PermissionOutcome: Equatable, Sendable {
 
   let _status: PassthroughSubject<Status, Never>
   private var backgroundDeliveryTask: BackgroundDeliveryTask? = nil
+  /// Sample types registered for background delivery in this process run. Each type is
+  /// re-registered once per run, since registrations may not survive a relaunch.
+  private var backgroundDeliveryRegisteredThisRun: Set<String> = []
   let backgroundDeliveryEnablement = BackgroundDeliveryEnablement()
 
   private var cancellables: Set<AnyCancellable> = []
@@ -102,6 +105,7 @@ public enum PermissionOutcome: Equatable, Sendable {
   let resourcesDeferredUntilUnlock = DeferredResources()
   private let backendSyncStateParkingLot = ParkingLot()
   private let connectDisconnectParkingLot = ParkingLot()
+  private let backgroundDeliveryRegistration = ParkingLot().semaphore
 
   /// `checkBackgroundUpdates` suspends between reading and replacing the observer task.
   /// Overlapping calls would each register a set of observers.
@@ -392,6 +396,10 @@ public extension VitalHealthKitClient {
     let task: TaskHandle?
     /// Identifiers of the observed sample types.
     let observedTypes: Set<String>
+    let sampleTypes: Set<HKSampleType>
+    /// Resources active at the last authorization check, which decide registration frequencies.
+    /// Unknown for observers set up at launch, until the check.
+    var activeResources: Set<RemappedVitalResource>?
     let streamContinuation: AsyncStream<BackgroundDeliveryStage>.Continuation
 
     func cancel() {
@@ -433,10 +441,14 @@ extension VitalHealthKitClient {
 
     // Reconfigure the observers only if the set of observed types has changed, or we have not
     // configured them before.
-    guard observedTypes != backgroundDeliveryTask?.observedTypes else { return }
+    if observedTypes != backgroundDeliveryTask?.observedTypes {
+      startObservers(for: bundles)
+      observedSampleTypesStore.set(observedTypes)
+    }
 
-    startObservers(for: bundles)
-    observedSampleTypesStore.set(observedTypes)
+    // Registration frequencies may have changed even when the observed types have not.
+    backgroundDeliveryTask?.activeResources = state.activeResources
+    scheduleBackgroundDeliveryRefresh()
   }
 
   /// Observes the sample types observed at the last authorization check, if any.
@@ -462,7 +474,10 @@ extension VitalHealthKitClient {
         return
       }
 
-      startObservers(for: observedSampleTypeBundles { observedTypes.contains($0.identifier) })
+      let bundles = observedSampleTypeBundles { observedTypes.contains($0.identifier) }
+      startObservers(for: bundles)
+      // The authorization check that follows registers each type at its configured frequency.
+      enableBackgroundDeliveryAtAppliedFrequency(for: bundles.lazy.flatMap { $0 })
     }
   }
 
@@ -489,8 +504,8 @@ extension VitalHealthKitClient {
     let typesCount = bundles.reduce(0) { $0 + $1.count }
     VitalLogger.healthKit.info("will observe \(typesCount) types", source: "StartObservers")
 
-    /// Enable background deliveries
-    enableBackgroundDeliveryAfresh(for: bundles.lazy.flatMap { $0 })
+    // Failures from the previously observed sample types no longer apply.
+    backgroundDeliveryEnablement.reset()
 
     let stream: AsyncStream<BackgroundDeliveryStage>
     let streamContinuation: AsyncStream<BackgroundDeliveryStage>.Continuation
@@ -573,9 +588,16 @@ extension VitalHealthKitClient {
       }
     }
 
+    guard let payloadListener else {
+      streamContinuation.finish()
+      return
+    }
+
     self.backgroundDeliveryTask = BackgroundDeliveryTask(
       task: payloadListener,
       observedTypes: Set(bundles.flatMap { $0.map(\.identifier) }),
+      sampleTypes: Set(bundles.lazy.flatMap { $0 }),
+      activeResources: nil,
       streamContinuation: streamContinuation
     )
 
@@ -631,23 +653,112 @@ extension VitalHealthKitClient {
     }
   }
 
-  func enableBackgroundDelivery(for sampleTypes: some Sequence<HKSampleType>) {
-    let enablement = backgroundDeliveryEnablement
+  func markHistoricalStageDone(for resource: RemappedVitalResource) {
+    let wasDone = storage.historicalStageDone(for: resource)
+    storage.markHistoricalStageDone(for: resource)
+    if !wasDone {
+      scheduleBackgroundDeliveryRefresh()
+    }
+  }
+
+  private func scheduleBackgroundDeliveryRefresh() {
+    scope.task(priority: .high) { @MainActor in
+      try await self.backgroundDeliveryRegistration.acquire()
+      defer { self.backgroundDeliveryRegistration.release() }
+
+      // Before first unlock, sync state and applied frequencies read empty.
+      guard
+        self.protectedData.isAvailable,
+        let task = self.backgroundDeliveryTask,
+        let activeResources = task.activeResources
+      else { return }
+      await self.enableBackgroundDelivery(for: task.sampleTypes, activeResources: activeResources)
+    }
+  }
+
+  func desiredBackgroundDeliveryFrequency(
+    for sampleType: HKSampleType,
+    activeResources: Set<RemappedVitalResource>,
+    configuredFrequencies: BackgroundSyncFrequencies
+  ) -> HKUpdateFrequency {
+    let resources = VitalHealthKitStore.sampleTypeToVitalResource(type: sampleType)
+      .map(VitalHealthKitStore.remapResource)
+      .filter(activeResources.contains)
+    // A shared sample type must keep delivering promptly for each resource it feeds.
+    guard !resources.isEmpty, resources.allSatisfy(storage.historicalStageDone(for:)) else {
+      return .immediate
+    }
+
+    // The most frequent need wins. A resource without a configured frequency is not throttled.
+    let frequencies = resources.map { resource -> HKUpdateFrequency in
+      switch configuredFrequencies[resource.wrapped.backfillType] {
+      case nil: return .immediate
+      case .hourly: return .hourly
+      case .daily: return .daily
+      }
+    }
+    return frequencies.min { $0.rawValue < $1.rawValue } ?? .immediate
+  }
+
+  @MainActor
+  private func enableBackgroundDelivery(
+    for sampleTypes: Set<HKSampleType>,
+    activeResources: Set<RemappedVitalResource>
+  ) async {
+    let configuredFrequencies = storage.getLocalSyncState()?.backgroundSyncFrequencies ?? BackgroundSyncFrequencies()
+    var appliedFrequencies = storage.appliedBackgroundDeliveryFrequencies
 
     for sampleType in sampleTypes {
-      let attemptID = enablement.beginAttempt(for: sampleType)
+      guard !Task.isCancelled else { return }
+      let frequency = desiredBackgroundDeliveryFrequency(
+        for: sampleType,
+        activeResources: activeResources,
+        configuredFrequencies: configuredFrequencies
+      )
+      let identifier = sampleType.identifier
+      let appliedFrequency = appliedFrequencies[identifier] ?? HKUpdateFrequency.immediate.rawValue
 
-      store.enableBackgroundDelivery(sampleType, .immediate) { success, failure in
-        let succeeded = failure == nil && success
-        enablement.recordResult(succeeded: succeeded, for: sampleType, attemptID: attemptID)
-
-        guard succeeded else {
-          VitalLogger.healthKit.error("failed: \(sampleType.shortenedIdentifier); error = \(String(describing: failure))", source: "EnableBgDelivery")
-          return
-        }
-
-        VitalLogger.healthKit.info("enabled: \(sampleType.shortenedIdentifier)", source: "EnableBgDelivery")
+      if appliedFrequency == frequency.rawValue && backgroundDeliveryRegisteredThisRun.contains(identifier) {
+        continue
       }
+
+      let attemptID = backgroundDeliveryEnablement.beginAttempt(for: sampleType)
+      let description = "\(sampleType.shortenedIdentifier); frequency = \(frequency.logDescription)"
+      // Older SDKs registered at immediate without recording the frequency.
+      if appliedFrequency != frequency.rawValue {
+        let (success, failure): (Bool, Error?) = await withCheckedContinuation { continuation in
+          store.disableBackgroundDelivery(sampleType) { success, failure in
+            continuation.resume(returning: (success, failure))
+          }
+        }
+        guard failure == nil && success else {
+          backgroundDeliveryEnablement.recordResult(succeeded: false, for: sampleType, attemptID: attemptID)
+          VitalLogger.healthKit.error("failed to disable: \(description); error = \(String(describing: failure))", source: "EnableBgDelivery")
+          continue
+        }
+        appliedFrequencies.removeValue(forKey: identifier)
+        storage.appliedBackgroundDeliveryFrequencies = appliedFrequencies
+        backgroundDeliveryRegisteredThisRun.remove(identifier)
+      }
+
+      // Register on the first refresh of this run even when the frequency matches, since
+      // delivery may have stopped across a relaunch.
+      let (success, failure): (Bool, Error?) = await withCheckedContinuation { continuation in
+        store.enableBackgroundDelivery(sampleType, frequency) { success, failure in
+          continuation.resume(returning: (success, failure))
+        }
+      }
+      let succeeded = failure == nil && success
+      backgroundDeliveryEnablement.recordResult(succeeded: succeeded, for: sampleType, attemptID: attemptID)
+      guard succeeded else {
+        VitalLogger.healthKit.error("failed: \(description); error = \(String(describing: failure))", source: "EnableBgDelivery")
+        continue
+      }
+
+      appliedFrequencies[identifier] = frequency.rawValue
+      storage.appliedBackgroundDeliveryFrequencies = appliedFrequencies
+      backgroundDeliveryRegisteredThisRun.insert(identifier)
+      VitalLogger.healthKit.info("enabled: \(description)", source: "EnableBgDelivery")
     }
   }
 
@@ -722,11 +833,39 @@ extension VitalHealthKitClient {
     self.configuration.isNil() == false && isCoreSignedIn()
   }
 
-  /// Enables background delivery for a new set of observed sample types.
-  /// Failures from the previous set no longer apply, and are forgotten.
-  func enableBackgroundDeliveryAfresh(for sampleTypes: some Sequence<HKSampleType>) {
-    backgroundDeliveryEnablement.reset()
-    enableBackgroundDelivery(for: sampleTypes)
+  /// Enables background delivery for the given sample types at their last applied frequency.
+  ///
+  /// Synchronous, so that it can run during app launch. Skipped before first unlock, when the
+  /// applied frequencies read empty: HealthKit keeps earlier registrations, and the refresh after
+  /// unlock registers each type at its configured frequency.
+  @MainActor
+  private func enableBackgroundDeliveryAtAppliedFrequency(for sampleTypes: some Sequence<HKSampleType>) {
+    guard protectedData.isAvailable else {
+      VitalLogger.healthKit.info("deferring enablement until first unlock", source: "EnableBgDelivery")
+      return
+    }
+
+    let appliedFrequencies = storage.appliedBackgroundDeliveryFrequencies
+    let enablement = backgroundDeliveryEnablement
+
+    for sampleType in sampleTypes {
+      // Older SDKs registered at immediate without recording the frequency.
+      let frequency = appliedFrequencies[sampleType.identifier].flatMap(HKUpdateFrequency.init(rawValue:)) ?? .immediate
+      let description = "\(sampleType.shortenedIdentifier); frequency = \(frequency.logDescription)"
+      let attemptID = enablement.beginAttempt(for: sampleType)
+
+      store.enableBackgroundDelivery(sampleType, frequency) { success, failure in
+        let succeeded = failure == nil && success
+        enablement.recordResult(succeeded: succeeded, for: sampleType, attemptID: attemptID)
+
+        guard succeeded else {
+          VitalLogger.healthKit.error("failed: \(description); error = \(String(describing: failure))", source: "EnableBgDelivery")
+          return
+        }
+
+        VitalLogger.healthKit.info("enabled at launch: \(description)", source: "EnableBgDelivery")
+      }
+    }
   }
 
   /// Retries background delivery enablement that failed earlier, without touching the observer
@@ -743,8 +882,10 @@ extension VitalHealthKitClient {
       return
     }
 
+    // Failed types are not marked as registered in this run, so the refresh retries exactly those,
+    // at their configured frequency.
     VitalLogger.healthKit.info("retrying \(failedSampleTypes.count) sample types", source: "EnableBgDelivery")
-    enableBackgroundDelivery(for: failedSampleTypes)
+    scheduleBackgroundDeliveryRefresh()
   }
 
   /// The background delivery state of the sample types observed for the backfill type, for display.
@@ -1146,12 +1287,10 @@ extension VitalHealthKitClient {
     VitalLogger.healthKit.info("cancelled outstanding tasks", source: "Reset")
 
     // Forget failures before disabling, so that a retry cannot re-enable delivery afterwards.
-    // Retries run synchronously on the main thread, so resetting there also waits out a retry
-    // that is already in progress.
     await MainActor.run {
       backgroundDeliveryEnablement.reset()
     }
-    await store.disableBackgroundDelivery()
+    await store.disableAllBackgroundDelivery()
 
     // Keep the cancelled scope installed until foreground-visible state is cleared.
     // Syncs deferred until first unlock belong to the signed-out user.
@@ -1160,6 +1299,7 @@ extension VitalHealthKitClient {
     await MainActor.run {
       history.reset()
       backgroundDeliveryTask = nil
+      backgroundDeliveryRegisteredThisRun = []
       backgroundDeliveryEnabled.set(value: false)
       SyncProgressStore.shared.clear()
       storage.clean()
@@ -1266,10 +1406,12 @@ extension VitalHealthKitClient {
 
       reportingInterval: backendState.reportingInterval ?? previousState?.reportingInterval,
       params: backendState.healthKitParams ?? UserSDKHealthKitParams.default,
-      sampleQueryHistory: previousState?.sampleQueryHistory ?? true
+      sampleQueryHistory: previousState?.sampleQueryHistory ?? true,
+      backgroundSyncFrequencies: backendState.backgroundSyncFrequencies
     )
 
     try storage.setLocalSyncState(state)
+    scheduleBackgroundDeliveryRefresh()
     _connectionStatusDidChange.send(())
 
     try checkSyncState(state)
@@ -1735,5 +1877,17 @@ extension SyncProgressStore {
 
     recordSync(syncID, status, errorDetails: errorSummary)
     VitalLogger.healthKit.error("\(status) \(errorSummary)", source: "Sync")
+  }
+}
+
+private extension HKUpdateFrequency {
+  var logDescription: String {
+    switch self {
+    case .immediate: return "immediate"
+    case .hourly: return "hourly"
+    case .daily: return "daily"
+    case .weekly: return "weekly"
+    @unknown default: return "\(rawValue)"
+    }
   }
 }

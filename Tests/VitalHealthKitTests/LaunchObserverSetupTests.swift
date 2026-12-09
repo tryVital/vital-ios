@@ -35,6 +35,32 @@ final class LaunchObserverSetupTests: XCTestCase {
   }
 
   @MainActor
+  func testObserversFromLastLaunchKeepTheirAppliedFrequency() {
+    let observedTypes = ObservedSampleTypesStore(gistStorage: VitalGistStorage(directoryURL: gistDirectory))
+    observedTypes.set([stepCount.identifier])
+    let storage = VitalHealthKitStorage(storage: .debug)
+    storage.appliedBackgroundDeliveryFrequencies = [stepCount.identifier: HKUpdateFrequency.hourly.rawValue]
+    var frequencies: [HKUpdateFrequency] = []
+    var store = VitalHealthKitStore.debug
+    store.execute = { _ in }
+    store.enableBackgroundDelivery = { _, frequency, completion in
+      frequencies.append(frequency)
+      completion(true, nil)
+    }
+    let client = VitalHealthKitClient(
+      configuration: .init(),
+      store: store,
+      storage: storage,
+      configurationStore: HealthConfigurationStore(gistStorage: VitalGistStorage(directoryURL: gistDirectory)),
+      observedSampleTypesStore: observedTypes
+    )
+
+    client.setConfiguration(configuration: .init(backgroundDeliveryEnabled: true))
+
+    XCTAssertEqual(frequencies, [.hourly])
+  }
+
+  @MainActor
   func testAuthorizationCheckRecordsTypesForNextLaunch() async {
     let observedTypes = ObservedSampleTypesStore(gistStorage: VitalGistStorage(directoryURL: gistDirectory))
     let recorder = StoreRecorder()

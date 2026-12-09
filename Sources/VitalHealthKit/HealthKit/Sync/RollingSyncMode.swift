@@ -43,7 +43,7 @@ struct RollingSyncMode: SyncMode {
       upload: upload,
       commit: {
         if !state.sampleQueryHistory {
-          client.storage.markHistoricalStageDone(for: resource)
+          client.markHistoricalStageDone(for: resource)
         }
 
         return true

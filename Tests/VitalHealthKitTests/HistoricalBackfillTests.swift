@@ -2387,7 +2387,7 @@ final class HistoricalBackfillTests: XCTestCase {
     var store = VitalHealthKitStore.debug
     store.authorizationState = { _ in ([.body: true], [:], []) }
     store.readResource = { _, _, _, _ in reads += 1; return (nil, []) }
-    store.disableBackgroundDelivery = {
+    store.disableAllBackgroundDelivery = {
       disabling.set(value: true)
       try? await withCancellationAwareContinuation { unblockReset.set(value: $0) }
     }
