@@ -78,7 +78,7 @@ public struct ForEachVitalResource: View {
 
             if let history = resource.latestHistoricalSync, historicalState.isOngoing {
               HStack(spacing: 4) {
-                icon(for: history.lastStatus)
+                icon(for: history.lastStatus, in: .historical)
                   .frame(width: 14, height: 14)
                 Text(verbatim: "History: \(String(describing: history.lastStatus))")
               }
@@ -409,7 +409,7 @@ private struct HistoricalCardView: View {
     VStack(alignment: .leading, spacing: 4) {
       HStack(alignment: .center) {
         if let latestSync, state.isOngoing {
-          icon(for: latestSync.lastStatus)
+          icon(for: latestSync.lastStatus, in: .historical)
             .frame(width: 22, height: 22)
         }
 
@@ -515,7 +515,7 @@ private struct ResourceSyncFeedView: View {
 
             } label: {
               HStack(alignment: .center) {
-                icon(for: sync.lastStatus)
+                icon(for: sync.lastStatus, in: lane)
                   .frame(width: 22, height: 22)
 
                 VStack(alignment: .leading) {
@@ -677,9 +677,15 @@ private struct ResourceSystemEventView: View {
   }
 }
 
+/// A historical backfill logs all its windows to one sync, which is only marked completed after
+/// the final window. Between windows, it stays at `uploadedChunk`, so that must not read as running.
 @ViewBuilder
-private func icon(for status: SyncProgress.SyncStatus) -> some View {
+private func icon(for status: SyncProgress.SyncStatus, in lane: SyncFeedLane = .daily) -> some View {
   switch status {
+  case .uploadedChunk where lane == .historical:
+    Image(systemName: "checkmark.square.fill")
+      .foregroundColor(Color.gray)
+      .accessibilityLabel(Text("Chunk Uploaded"))
   case .completed:
     Image(systemName: "checkmark.square.fill")
       .foregroundColor(Color.green)
