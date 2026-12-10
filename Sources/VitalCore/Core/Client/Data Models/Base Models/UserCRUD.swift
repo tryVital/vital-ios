@@ -46,12 +46,14 @@ public struct SingleBackfillTypeOverride: Codable {
 
 @_spi(VitalSDKInternals)
 public struct TeamDataPullPreferences: Codable {
-  public let historicalDaysToPull: Int
+  /// The team default. `nil` if the team has not set one, in which case the SDK falls back to
+  /// `numberOfDaysToBackFill` for backfill types without an override.
+  public let historicalDaysToPull: Int?
   public let backfillTypeOverrides: [BackfillType: SingleBackfillTypeOverride]?
 
   public init(from decoder: Decoder) throws {
     let container = try decoder.container(keyedBy: CodingKeys.self)
-    self.historicalDaysToPull = try container.decode(Int.self, forKey: .historicalDaysToPull)
+    self.historicalDaysToPull = try container.decodeIfPresent(Int.self, forKey: .historicalDaysToPull)
     self.backfillTypeOverrides = try container.decodeIfPresent([String: SingleBackfillTypeOverride].self, forKey: .backfillTypeOverrides).map {
       Dictionary(uniqueKeysWithValues: $0.map { (BackfillType(rawValue: $0.key), $0.value) })
     } ?? nil
@@ -59,7 +61,7 @@ public struct TeamDataPullPreferences: Codable {
 
   public func encode(to encoder: Encoder) throws {
     var container = encoder.container(keyedBy: CodingKeys.self)
-    try container.encode(historicalDaysToPull, forKey: .historicalDaysToPull)
+    try container.encodeIfPresent(historicalDaysToPull, forKey: .historicalDaysToPull)
 
     if let backfillTypeOverrides = backfillTypeOverrides {
       let overrides = Dictionary(uniqueKeysWithValues: backfillTypeOverrides.map { ($0.key.rawValue, $0.value) })
