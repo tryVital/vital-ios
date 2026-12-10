@@ -563,10 +563,15 @@ private enum HistoricalState {
   init(backfill: HistoricalBackfill?, latestSync: SyncProgress.Sync?) {
     let hasFailures = (backfill?.failedAttempts ?? 0) > 0 || backfill?.skippedFailure != nil
 
-    if latestSync?.lastStatus == .error || hasFailures {
-      self = .errored
-    } else if backfill?.completed == true {
+    // A historical sync is only marked completed once the whole stage is done. Some paths
+    // complete it without a backfill record, e.g. the rolling historical stage when sample
+    // query history is off, or an empty historical range.
+    let isCompleted = backfill?.completed == true || latestSync?.lastStatus == .completed
+
+    if isCompleted {
       self = .completed
+    } else if latestSync?.lastStatus == .error || hasFailures {
+      self = .errored
     } else if backfill == nil && latestSync == nil {
       self = .notStarted
     } else {
