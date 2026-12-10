@@ -320,6 +320,76 @@ final class HistoricalBackfillTests: XCTestCase {
     XCTAssertEqual(registration.rangeEnd, local.historicalEndDate)
   }
 
+  func testSyncStateResponseDecodesPullPreferencesWithoutTeamDefault() async throws {
+    let decoder = makeClient(environment: .sandbox(.us)).configuration.decoder
+    let preferencesBodies = [
+      """
+      {"historical_days_to_pull": null, "backfill_type_overrides": {"workouts": {"historical_days_to_pull": 7}}}
+      """,
+      """
+      {"backfill_type_overrides": {"workouts": {"historical_days_to_pull": 7}}}
+      """,
+    ]
+
+    for preferencesBody in preferencesBodies {
+      let body = """
+      {"status": "active", "ingestion_start": null, "request_start_date": null, "request_end_date": null, "pull_preferences": \(preferencesBody)}
+      """
+      let response: UserSDKSyncStateResponse = try await decode(Data(body.utf8), using: decoder)
+      let preferences = try XCTUnwrap(response.pullPreferences)
+      XCTAssertNil(preferences.historicalDaysToPull)
+      XCTAssertEqual(preferences.backfillTypeOverrides?[VitalResource.workout.backfillType]?.historicalDaysToPull, 7)
+    }
+  }
+
+  func testHistoricalStartDateWithoutTeamDefaultUsesOverrideOrDefaultDaysToBackfill() throws {
+    let json = """
+    {
+      "historicalDaysToPull": null,
+      "backfillTypeOverrides": {
+        "workouts": { "historicalDaysToPull": 7 }
+      }
+    }
+    """
+    let preferences = try JSONDecoder().decode(TeamDataPullPreferences.self, from: Data(json.utf8))
+    let local = state(days: 30, teamDataPullPreferences: preferences)
+
+    XCTAssertEqual(local.historicalStartDate(for: .workout), Date.dateAgo(local.historicalStageAnchor, days: 7))
+    XCTAssertEqual(local.historicalStartDate(for: .vitals(.heartRate)), Date.dateAgo(local.historicalStageAnchor, days: 30))
+    XCTAssertEqual(local.historicalStartDate(for: .body), Date.dateAgo(local.historicalStageAnchor, days: 30))
+  }
+
+  func testPersistedPullPreferencesDecodeWithAndWithoutTeamDefault() throws {
+    // Persisted by SDK versions that required a team default.
+    let legacyJSON = """
+    {
+      "historicalDaysToPull": 90,
+      "backfillTypeOverrides": {
+        "workouts": { "historicalDaysToPull": 7 }
+      }
+    }
+    """
+    let legacy = try JSONDecoder().decode(TeamDataPullPreferences.self, from: Data(legacyJSON.utf8))
+    let storage = VitalHealthKitStorage(storage: .debug)
+    try storage.setLocalSyncState(state(teamDataPullPreferences: legacy))
+    let restoredLegacy = try XCTUnwrap(storage.getLocalSyncState()?.teamDataPullPreferences)
+    XCTAssertEqual(restoredLegacy.historicalDaysToPull, 90)
+    XCTAssertEqual(restoredLegacy.backfillTypeOverrides?[VitalResource.workout.backfillType]?.historicalDaysToPull, 7)
+
+    let noDefaultJSON = """
+    {
+      "backfillTypeOverrides": {
+        "workouts": { "historicalDaysToPull": 7 }
+      }
+    }
+    """
+    let noDefault = try JSONDecoder().decode(TeamDataPullPreferences.self, from: Data(noDefaultJSON.utf8))
+    try storage.setLocalSyncState(state(teamDataPullPreferences: noDefault))
+    let restoredNoDefault = try XCTUnwrap(storage.getLocalSyncState()?.teamDataPullPreferences)
+    XCTAssertNil(restoredNoDefault.historicalDaysToPull)
+    XCTAssertEqual(restoredNoDefault.backfillTypeOverrides?[VitalResource.workout.backfillType]?.historicalDaysToPull, 7)
+  }
+
   func testUploadFailureDoesNotAdvanceCursorOrCompleteHistory() async throws {
     let storage = VitalHealthKitStorage(storage: .debug)
     try storage.setLocalSyncState(state())
