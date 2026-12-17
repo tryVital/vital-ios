@@ -122,3 +122,66 @@ extension Date {
     return Calendar.current.date(byAdding: .second, value: seconds, to: self)!
   }
 }
+
+class SampleMetadataTests: XCTestCase {
+
+  func testHKMetadataKeySyncVersionRawValue() {
+    XCTAssertEqual(HKMetadataKeySyncVersion, "HKMetadataKeySyncVersion")
+  }
+
+  func testLargeIntegerSyncVersionIsForwardedWithoutExponent() {
+    var metadata: [String: String] = [:]
+    addMetadata(NSNumber(value: 1794367061), forKey: HKMetadataKeySyncVersion, into: &metadata)
+    addMetadata(1794382962 as Int, forKey: "Int", into: &metadata)
+    addMetadata(NSNumber(value: Int64(1794384232)), forKey: "Int64", into: &metadata)
+    XCTAssertEqual(metadata[HKMetadataKeySyncVersion], "1794367061")
+    XCTAssertEqual(metadata["Int"], "1794382962")
+    XCTAssertEqual(metadata["Int64"], "1794384232")
+  }
+
+  func testDoubleIsForwarded() {
+    var metadata: [String: String] = [:]
+    addMetadata(NSNumber(value: 12.5), forKey: "d", into: &metadata)
+    addMetadata(1794367061.5 as Double, forKey: "big", into: &metadata)
+    XCTAssertEqual(metadata["d"], "12.5")
+    XCTAssertEqual(metadata["big"], "1794367061.5")
+  }
+
+  func testBoolKeepsExistingBehaviour() {
+    var metadata: [String: String] = [:]
+    addMetadata(true, forKey: "t", into: &metadata)
+    addMetadata(false, forKey: "f", into: &metadata)
+    addMetadata(NSNumber(value: true), forKey: "nt", into: &metadata)
+    addMetadata(NSNumber(value: false), forKey: "nf", into: &metadata)
+    XCTAssertEqual(metadata, ["t": "1", "f": "0", "nt": "1", "nf": "0"])
+  }
+
+  func testStringIsUnchanged() {
+    var metadata: [String: String] = [:]
+    addMetadata("hello", forKey: "s", into: &metadata)
+    XCTAssertEqual(metadata["s"], "hello")
+  }
+
+  func testUnsupportedTypesAreStillDropped() {
+    var metadata: [String: String] = [:]
+    addMetadata(Date(), forKey: "date", into: &metadata)
+    addMetadata(HKQuantity(unit: .count(), doubleValue: 1), forKey: "q", into: &metadata)
+    XCTAssertTrue(metadata.isEmpty)
+  }
+
+  func testSampleMetadataForwardsSyncVersionButSleepStitchingDoesNot() {
+    let sample = HKCategorySample(
+      type: HKCategoryType(.sleepAnalysis),
+      value: HKCategoryValueSleepAnalysis.asleepCore.rawValue,
+      start: Date(timeIntervalSince1970: 0),
+      end: Date(timeIntervalSince1970: 60),
+      metadata: [
+        HKMetadataKeySyncIdentifier: "id",
+        HKMetadataKeySyncVersion: 1794367061,
+        HKMetadataKeyWasUserEntered: true,
+      ]
+    )
+    XCTAssertEqual(sampleMetadata(sample)[HKMetadataKeySyncVersion], "1794367061")
+    XCTAssertEqual(sampleMetadataForSleepStitching(sample), ["HKWasUserEntered": "1"])
+  }
+}
