@@ -204,19 +204,9 @@ func addMetadata(_ value: Any, forKey key: String, into metadata: inout [String:
     metadata[key] = stringValue
   } else if let boolValue = value as? Bool {
     metadata[key] = boolValue ? "1" : "0"
-  } else if let number = value as? NSNumber {
-    // Numeric metadata, e.g. `HKMetadataKeySyncVersion` (a Unix timestamp written by Oura).
-    // Integers are written without a decimal point or exponent. Real booleans and 0/1 numbers
-    // are handled by the `Bool` branch above, so existing payloads are unchanged.
-    switch CFNumberGetType(number) {
-    case .float32Type, .float64Type, .floatType, .doubleType, .cgFloatType:
-      let doubleValue = number.doubleValue
-      if doubleValue.isFinite {
-        metadata[key] = String(doubleValue)
-      }
-    default:
-      metadata[key] = number.stringValue
-    }
+  } else if let number = value as? NSNumber, number.doubleValue.isFinite {
+    // Numeric metadata, e.g. `HKMetadataKeySyncVersion`. NSNumber 0/1 take the `Bool` branch above (same string).
+    metadata[key] = number.stringValue
   }
 }
 

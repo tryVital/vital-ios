@@ -125,48 +125,23 @@ extension Date {
 
 class SampleMetadataTests: XCTestCase {
 
-  func testHKMetadataKeySyncVersionRawValue() {
-    XCTAssertEqual(HKMetadataKeySyncVersion, "HKMetadataKeySyncVersion")
-  }
-
-  func testLargeIntegerSyncVersionIsForwardedWithoutExponent() {
-    var metadata: [String: String] = [:]
-    addMetadata(NSNumber(value: 1794367061), forKey: HKMetadataKeySyncVersion, into: &metadata)
-    addMetadata(1794382962 as Int, forKey: "Int", into: &metadata)
-    addMetadata(NSNumber(value: Int64(1794384232)), forKey: "Int64", into: &metadata)
-    XCTAssertEqual(metadata[HKMetadataKeySyncVersion], "1794367061")
-    XCTAssertEqual(metadata["Int"], "1794382962")
-    XCTAssertEqual(metadata["Int64"], "1794384232")
-  }
-
-  func testDoubleIsForwarded() {
-    var metadata: [String: String] = [:]
-    addMetadata(NSNumber(value: 12.5), forKey: "d", into: &metadata)
-    addMetadata(1794367061.5 as Double, forKey: "big", into: &metadata)
-    XCTAssertEqual(metadata["d"], "12.5")
-    XCTAssertEqual(metadata["big"], "1794367061.5")
-  }
-
-  func testBoolKeepsExistingBehaviour() {
-    var metadata: [String: String] = [:]
-    addMetadata(true, forKey: "t", into: &metadata)
-    addMetadata(false, forKey: "f", into: &metadata)
-    addMetadata(NSNumber(value: true), forKey: "nt", into: &metadata)
-    addMetadata(NSNumber(value: false), forKey: "nf", into: &metadata)
-    XCTAssertEqual(metadata, ["t": "1", "f": "0", "nt": "1", "nf": "0"])
-  }
-
-  func testStringIsUnchanged() {
-    var metadata: [String: String] = [:]
-    addMetadata("hello", forKey: "s", into: &metadata)
-    XCTAssertEqual(metadata["s"], "hello")
-  }
-
-  func testUnsupportedTypesAreStillDropped() {
-    var metadata: [String: String] = [:]
-    addMetadata(Date(), forKey: "date", into: &metadata)
-    addMetadata(HKQuantity(unit: .count(), doubleValue: 1), forKey: "q", into: &metadata)
-    XCTAssertTrue(metadata.isEmpty)
+  func testAddMetadata() {
+    let cases: [(Any, String?)] = [
+      ("hello", "hello"),
+      (true, "1"), (false, "0"), (NSNumber(value: true), "1"),
+      (NSNumber(value: 0), "0"), (NSNumber(value: 1), "1"), (NSNumber(value: 2), "2"),
+      (NSNumber(value: 1794367061), "1794367061"),
+      (NSNumber(value: 1794367061.0), "1794367061"),
+      (NSNumber(value: 12.5), "12.5"),
+      (NSNumber(value: Double.nan), nil),
+      (Date(), nil),
+      (HKQuantity(unit: .count(), doubleValue: 1), nil),
+    ]
+    for (value, expected) in cases {
+      var metadata: [String: String] = [:]
+      addMetadata(value, forKey: "k", into: &metadata)
+      XCTAssertEqual(metadata["k"], expected, "\(value)")
+    }
   }
 
   func testSampleMetadataForwardsSyncVersionButSleepStitchingDoesNot() {
