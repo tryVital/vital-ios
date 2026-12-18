@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- HealthKit sample metadata now includes numeric values (e.g. `HKMetadataKeySyncVersion`), sent as strings.
 - JWT session verification now reports `VitalJWTAuthError.keychainInaccessible` when protected data is unavailable. Retry after protected data becomes available; the session is preserved without a reset. Consumers with exhaustive switches over `VitalJWTAuthError` must handle this new public case.
 - The `identifyExternalUser` authentication callback must fetch and return credentials without invoking or awaiting SDK lifecycle operations (`signIn`, `signOut`, or `identifyExternalUser`), because session operations are serialized.
 - `VitalClient.status` now reports `.pendingReauthentication` for a JWT user whose refresh token was revoked. `.signedIn` remains set for that user, and while the Keychain is temporarily inaccessible. `.signedIn` is no longer set, and `currentUserId` is `nil`, when the JWT credentials are missing or belong to a different user.

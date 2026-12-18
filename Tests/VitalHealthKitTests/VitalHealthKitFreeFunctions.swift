@@ -122,3 +122,41 @@ extension Date {
     return Calendar.current.date(byAdding: .second, value: seconds, to: self)!
   }
 }
+
+class SampleMetadataTests: XCTestCase {
+
+  func testAddMetadata() {
+    let cases: [(Any, String?)] = [
+      ("hello", "hello"),
+      (true, "1"), (false, "0"), (NSNumber(value: true), "1"),
+      (NSNumber(value: 0), "0"), (NSNumber(value: 1), "1"), (NSNumber(value: 2), "2"),
+      (NSNumber(value: 1794367061), "1794367061"),
+      (NSNumber(value: 1794367061.0), "1794367061"),
+      (NSNumber(value: 12.5), "12.5"),
+      (NSNumber(value: Double.nan), nil),
+      (Date(), nil),
+      (HKQuantity(unit: .count(), doubleValue: 1), nil),
+    ]
+    for (value, expected) in cases {
+      var metadata: [String: String] = [:]
+      addMetadata(value, forKey: "k", into: &metadata)
+      XCTAssertEqual(metadata["k"], expected, "\(value)")
+    }
+  }
+
+  func testSampleMetadataForwardsSyncVersionButSleepStitchingDoesNot() {
+    let sample = HKCategorySample(
+      type: HKCategoryType(.sleepAnalysis),
+      value: HKCategoryValueSleepAnalysis.asleepCore.rawValue,
+      start: Date(timeIntervalSince1970: 0),
+      end: Date(timeIntervalSince1970: 60),
+      metadata: [
+        HKMetadataKeySyncIdentifier: "id",
+        HKMetadataKeySyncVersion: 1794367061,
+        HKMetadataKeyWasUserEntered: true,
+      ]
+    )
+    XCTAssertEqual(sampleMetadata(sample)[HKMetadataKeySyncVersion], "1794367061")
+    XCTAssertEqual(sampleMetadataForSleepStitching(sample), ["HKWasUserEntered": "1"])
+  }
+}

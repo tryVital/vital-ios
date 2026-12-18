@@ -204,6 +204,9 @@ func addMetadata(_ value: Any, forKey key: String, into metadata: inout [String:
     metadata[key] = stringValue
   } else if let boolValue = value as? Bool {
     metadata[key] = boolValue ? "1" : "0"
+  } else if let number = value as? NSNumber, number.doubleValue.isFinite {
+    // Numeric metadata, e.g. `HKMetadataKeySyncVersion`. NSNumber 0/1 take the `Bool` branch above (same string).
+    metadata[key] = number.stringValue
   }
 }
 
