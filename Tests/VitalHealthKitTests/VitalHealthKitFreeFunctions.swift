@@ -122,3 +122,42 @@ extension Date {
     return Calendar.current.date(byAdding: .second, value: seconds, to: self)!
   }
 }
+
+class SampleMetadataTests: XCTestCase {
+
+  private func categorySample(_ id: HKCategoryTypeIdentifier, value: Int) -> HKCategorySample {
+    HKCategorySample(
+      type: HKCategoryType(id),
+      value: value,
+      start: Date(timeIntervalSince1970: 0),
+      end: Date(timeIntervalSince1970: 60),
+      metadata: [
+        HKMetadataKeySyncIdentifier: "id",
+        HKMetadataKeySyncVersion: 1794367061,
+        HKMetadataKeyWasUserEntered: true,
+      ]
+    )
+  }
+
+  func testSleepSampleForwardsSyncVersion() {
+    let sample = categorySample(.sleepAnalysis, value: HKCategoryValueSleepAnalysis.asleepCore.rawValue)
+    XCTAssertEqual(LocalQuantitySample(categorySample: sample).metadata?[HKMetadataKeySyncVersion], "1794367061")
+  }
+
+  func testNonSleepCategorySampleDoesNotForwardSyncVersion() {
+    let sample = categorySample(.mindfulSession, value: 0)
+    XCTAssertNil(LocalQuantitySample(categorySample: sample).metadata?[HKMetadataKeySyncVersion])
+    XCTAssertNil(sampleMetadata(sample)[HKMetadataKeySyncVersion])
+  }
+
+  func testSampleMetadataIsUnchangedForNumbers() {
+    let sample = categorySample(.sleepAnalysis, value: HKCategoryValueSleepAnalysis.asleepCore.rawValue)
+    XCTAssertNil(sampleMetadata(sample)[HKMetadataKeySyncVersion])
+    XCTAssertEqual(sampleMetadata(sample)[HKMetadataKeyWasUserEntered], "1")
+  }
+
+  func testSleepStitchingExcludesSyncVersion() {
+    let sample = categorySample(.sleepAnalysis, value: HKCategoryValueSleepAnalysis.asleepCore.rawValue)
+    XCTAssertEqual(sampleMetadataForSleepStitching(sample), ["HKWasUserEntered": "1"])
+  }
+}
